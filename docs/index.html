@@ -1,347 +1,291 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-mode="color">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title data-zh="Folio · 素笺 — Kindle Voyage 原生 Rust 墨水屏阅读器（开源）" data-en="Folio — Native Rust E-Ink Reader for Kindle Voyage (Open Source)">Folio · 素笺 — Kindle Voyage 原生 Rust 墨水屏阅读器（开源）</title>
-<meta name="description" content="Folio（素笺）是面向 Kindle Voyage（第 7 代）的纯 Rust 原生墨水屏阅读器：2.0 MB 静态单文件、零 C 依赖、1 秒无缝退原厂、纸书级中文排版、无线伴侣传书与 StarDict 离线词典。">
-<meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#fdfcf8" media="(prefers-color-scheme: light)">
-<meta name="theme-color" content="#0c0c0e" media="(prefers-color-scheme: dark)">
-<meta property="og:type" content="website">
-<meta property="og:url" content="https://bdarno.github.io/Folio/">
-<meta property="og:site_name" content="Folio · 素笺">
-<meta property="og:title" content="Folio · 素笺 — 让尘封的 Kindle Voyage，回归一页好纸">
-<meta property="og:description" content="纯 Rust 静态单文件 · 零 C 依赖 · 1 秒退原厂 · 纸书级中文排版 · 无线伴侣 · 离线词典">
-<meta property="og:image" content="https://bdarno.github.io/Folio/assets/img/screen_reader.png">
-<meta name="twitter:card" content="summary_large_image">
+<title data-zh="Folio · 素笺 — Kindle Voyage 原生 Rust 墨水屏阅读器" data-en="Folio — Native Rust E-Ink Reader for Kindle Voyage">Folio · 素笺 — Kindle Voyage 原生 Rust 墨水屏阅读器</title>
+<meta name="description" content="Folio（素笺）是面向 Kindle Voyage 的纯 Rust 原生墨水屏阅读器：2.0 MB 静态单文件、1 秒无缝退原厂、纸书级中文排版、无线伴侣传书与 StarDict 离线词典。">
+<link rel="icon" href="assets/img/icon-96.png" sizes="96x96" type="image/png">
+<link rel="icon" href="assets/img/icon-32.png" sizes="32x32" type="image/png">
+<link rel="apple-touch-icon" href="assets/img/icon-180.png">
 <link rel="stylesheet" href="assets/css/ink.css">
 </head>
 <body>
 
-<header class="topbar">
-  <div class="topbar-in">
-    <a class="brand" href="#top">
-      <span class="brand-mark" aria-hidden="true">素</span>
-      <span data-zh="Folio · 素笺" data-en="Folio">Folio · 素笺</span>
-    </a>
-    <nav class="nav" aria-label="Primary navigation">
-      <a href="#features" data-zh="特性" data-en="Features">特性</a>
-      <a href="#install" data-zh="安装" data-en="Install">安装</a>
-      <a href="#faq" data-zh="注意事项" data-en="FAQ">注意事项</a>
-      <a href="#changelog" data-zh="日志" data-en="Changelog">日志</a>
-      <a href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener">GitHub</a>
-    </nav>
-    <div class="nav-controls">
-      <button id="lang-toggle" class="chip-btn" type="button" aria-label="Switch to English">EN</button>
-      <button id="theme-toggle" class="chip-btn" type="button" aria-label="Toggle theme">夜间</button>
+<div id="world" class="world">
+  <!-- Floating transparent topbar -->
+  <header class="topbar">
+    <div class="topbar-in">
+      <a class="brand" href="#top" aria-label="Folio home">
+        <img class="brand-icon" src="assets/img/icon-logo.webp" width="38" height="38" alt="">
+        <span data-zh="Folio · 素笺" data-en="Folio">Folio · 素笺</span>
+      </a>
+      <div class="top-actions">
+        <button id="mode-toggle" class="pill-ctl" type="button" aria-pressed="false">
+          <span class="mode-dot" aria-hidden="true"></span>
+          <span id="mode-label" data-zh="墨水黑白" data-en="E-Ink B&amp;W">墨水黑白</span>
+        </button>
+        <button id="lang-toggle" class="pill-ctl" type="button" aria-label="Switch language">EN</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- Illustrated sky layer -->
+  <div class="depth d-sky" aria-hidden="true">
+    <span class="sparkle" style="top:16%;left:9%;width:7px;height:7px;background:#4f8cff;--tw-dur:2.8s;--tw-del:-0.4s"></span>
+    <span class="sparkle" style="top:24%;left:23%;width:5px;height:5px;background:#f472b6;--tw-dur:3.5s;--tw-del:-1.2s"></span>
+    <span class="sparkle sparkle-star" style="top:11%;left:31%;--tw-dur:3.1s;--tw-del:-0.8s"></span>
+    <span class="sparkle" style="top:8%;left:62%;width:6px;height:6px;background:#2ec492;--tw-dur:4.1s;--tw-del:-1.9s"></span>
+    <span class="sparkle" style="top:22%;left:74%;width:6px;height:6px;background:#ff6b4a;--tw-dur:2.6s;--tw-del:-0.6s"></span>
+    <span class="sparkle sparkle-star" style="top:28%;right:14%;--tw-dur:3.7s;--tw-del:-2.1s"></span>
+    <span class="sparkle" style="top:64%;left:8%;width:8px;height:8px;background:#ffd447;--tw-dur:3.3s;--tw-del:-1.5s"></span>
+    <span class="sparkle sparkle-star" style="top:46%;left:45%;width:12px;height:12px;background:#f472b6;--tw-dur:4.3s;--tw-del:-2.6s"></span>
+    <span class="sparkle" style="top:15%;right:22%;width:5px;height:5px;background:#5ea8ff;--tw-dur:3.9s;--tw-del:-0.9s"></span>
+
+    <span class="shooting-star shooting-star-1"></span>
+    <span class="shooting-star shooting-star-2"></span>
+
+    <img class="sky-moon" data-parallax="12" src="assets/img/moon.webp" alt="">
+    <img class="sky-planet" data-parallax="-10" src="assets/img/planet.webp" alt="">
+    <img class="sky-book sky-book-1" data-parallax="14" src="assets/img/flying_book.webp" alt="">
+    <img class="sky-book sky-book-2" data-parallax="-12" src="assets/img/flying_book.webp" alt="">
+    <img class="sky-plane" data-parallax="-16" src="assets/img/paper_plane.webp" alt="">
+  </div>
+
+  <!-- Bottom storybook paper-book & origami cloud horizon -->
+  <div class="depth d-horizon" aria-hidden="true">
+    <div class="horizon-wrap">
+      <img class="horizon-img" data-parallax="5" src="assets/img/paper_horizon.webp" alt="">
     </div>
   </div>
-</header>
 
-<main id="top">
-  <!-- HERO -->
-  <section class="hero">
-    <div class="wrap hero-in">
-      <div>
-        <p class="eyebrow" data-zh="KINDLE VOYAGE · 纯 RUST 原生墨水屏阅读器" data-en="KINDLE VOYAGE · NATIVE RUST E-INK READER">KINDLE VOYAGE · 纯 RUST 原生墨水屏阅读器</p>
-        <h1 data-zh="让尘封的 Kindle Voyage，回归一页好纸。" data-en="Bring Kindle Voyage back to the quiet craft of paper.">让尘封的 Kindle Voyage，回归一页好纸。</h1>
-        <p class="hero-lede" data-zh="一个不改动原厂分区的轻量原生阅读器。纯 Rust 单文件直连墨水屏与 PagePress 压敏键，内存仅 18–40 MB，1 秒无缝切回原厂桌面；按需还能一键切换 VoyagerOS（Android 8.1）运行微信读书。" data-en="A lightweight native reader that never touches stock partitions. Single static Rust binary driving e-ink and PagePress haptics directly in 18–40 MB RAM, returning to Kindle Home in ~1 second—with optional one-tap VoyagerOS (Android 8.1) handoff for WeRead.">一个不改动原厂分区的轻量原生阅读器。纯 Rust 单文件直连墨水屏与 PagePress 压敏键，内存仅 18–40 MB，1 秒无缝切回原厂桌面；按需还能一键切换 VoyagerOS（Android 8.1）运行微信读书。</p>
-
-        <ul class="hero-facts">
-          <li data-zh="2.0 MB 静态单文件" data-en="2.0 MB Static Binary">2.0 MB 静态单文件</li>
-          <li data-zh="~25 MB 内存 · 1 秒退原厂" data-en="~25 MB RAM · 1s Exit">~25 MB 内存 · 1 秒退原厂</li>
-          <li data-zh="零 C 依赖 · 真机实测" data-en="Zero C Deps · Hardware Verified">零 C 依赖 · 真机实测</li>
-        </ul>
-
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="#install" data-zh="开始安装" data-en="Get Started">开始安装</a>
-          <a class="btn" href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener" data-zh="GitHub 源码" data-en="Source on GitHub">GitHub 源码</a>
-          <a class="btn" href="https://github.com/Bdarno/Folio/stargazers" target="_blank" rel="noopener" data-zh="给个 Star ★" data-en="Star on GitHub ★">给个 Star ★</a>
-        </div>
-
-        <p class="hero-note" data-zh="提示：点击右侧 Kindle 两侧的 PagePress 压敏键，或下方按钮，切换 6 张实机渲染画面。" data-en="Tip: Click either PagePress bezel button on the Voyage mockup (or the pills below) to flip through 6 real screens.">提示：点击右侧 Kindle 两侧的 PagePress 压敏键，或下方按钮，切换 6 张实机渲染画面。</p>
-      </div>
-
-      <div class="device-stage">
-        <div class="voyage" role="region" aria-label="Kindle Voyage interactive preview">
+  <!-- Single-screen hero stage -->
+  <main class="stage">
+    <!-- Left: Kindle Voyage with cartoon cover + interactive PagePress -->
+    <div class="device-col">
+      <div class="voyage-wrap">
+        <button id="star-toggle" class="star-toggle" type="button" title="切换彩色 / Kindle 墨水黑白" aria-label="Toggle color and Kindle e-ink mode">✦</button>
+        <div id="voyage-device" class="voyage" role="region" aria-label="Kindle Voyage preview">
+          <div class="voyage-sheen" aria-hidden="true"></div>
           <button class="pagepress pagepress-left" type="button" data-dir="-1" aria-label="Previous screen">
-            <span class="pp-dot"></span>
-            <span class="pp-bar"></span>
+            <span class="pp-dot"></span><span class="pp-bar"></span>
           </button>
 
           <div id="voyage-screen-wrap" class="voyage-screen-wrap">
-            <img id="voyage-screen" class="voyage-screen" src="assets/img/screen_reader.png" alt="纸书阅读 · 中西文混排与标点挤压" width="1072" height="1448">
+            <img id="voyage-screen" class="voyage-screen is-art" src="assets/img/sleep_cartoon.webp" alt="Folio cartoon reading sleep screen">
           </div>
 
           <button class="pagepress pagepress-right" type="button" data-dir="1" aria-label="Next screen">
-            <span class="pp-dot"></span>
-            <span class="pp-bar"></span>
+            <span class="pp-dot"></span><span class="pp-bar"></span>
           </button>
 
-          <div class="voyage-wordmark" aria-hidden="true">kindle</div>
-        </div>
-
-        <p id="screen-caption" class="screen-caption">纸书阅读 · 中西文混排与标点挤压</p>
-
-        <div class="screen-switcher" role="group" aria-label="Preview screens">
-          <button class="screen-pill" type="button" data-index="0" aria-pressed="true" data-zh="阅读" data-en="Read">阅读</button>
-          <button class="screen-pill" type="button" data-index="1" aria-pressed="false" data-zh="书架" data-en="Shelf">书架</button>
-          <button class="screen-pill" type="button" data-index="2" aria-pressed="false" data-zh="菜单" data-en="Menu">菜单</button>
-          <button class="screen-pill" type="button" data-index="3" aria-pressed="false" data-zh="字体" data-en="Fonts">字体</button>
-          <button class="screen-pill" type="button" data-index="4" aria-pressed="false" data-zh="传书" data-en="Wi-Fi">传书</button>
-          <button class="screen-pill" type="button" data-index="5" aria-pressed="false" data-zh="壁纸" data-en="Sleep">壁纸</button>
+          <div id="voyage-caption" class="voyage-caption">屏幕暗下去，纸页亮起来</div>
         </div>
       </div>
     </div>
-  </section>
 
-  <!-- FEATURES -->
-  <section id="features" class="section section-alt">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="eyebrow">FEATURES</p>
-        <h2 data-zh="为 300 ppi 纯平墨水屏而重写" data-en="Rebuilt for 300 ppi flush glass e-ink">为 300 ppi 纯平墨水屏而重写</h2>
-        <p class="section-lede" data-zh="抛弃阴影、渐变与沉重的 Java 运行时。用纯粹的黑白灰与细黑线，重新兑现 Kindle Voyage 这块经典好屏的阅读质感。" data-en="No shadows, no gradients, no heavy Java runtime. Just crisp 16-level grayscale, hairline rules, and native speed tailored for Kindle Voyage.">抛弃阴影、渐变与沉重的 Java 运行时。用纯粹的黑白灰与细黑线，重新兑现 Kindle Voyage 这块经典好屏的阅读质感。</p>
+    <!-- Right: Everything important in one clean glance -->
+    <div class="copy-col">
+      <p class="eyebrow-pill" data-zh="专为 Kindle Voyage 打造的 Rust 阅读器" data-en="Pure Rust e-ink reader for Kindle Voyage">专为 Kindle Voyage 打造的 Rust 阅读器</p>
+      <h1>
+        <span data-zh="唤醒你的 " data-en="Wake your ">唤醒你的 </span><span class="hl">Kindle</span><span data-zh="。" data-en=".">。</span>
+      </h1>
+      <p class="lede" data-zh="纯 Rust 静态单文件直连墨水屏与压敏键，1 秒无缝切回原厂桌面，点亮一页真正耐看的好纸。" data-en="A single static Rust binary driving e-ink and PagePress directly—back to stock Home in ~1 second.">纯 Rust 静态单文件直连墨水屏与压敏键，1 秒无缝切回原厂桌面，点亮一页真正耐看的好纸。</p>
+
+      <div class="cta-row">
+        <button class="btn btn-primary" type="button" data-open-sheet="sheet-install" data-zh="↓ 安装与部署" data-en="↓ Install Guide">↓ 安装与部署</button>
+        <a class="btn" href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener" data-zh="✦ 在 GitHub 上给个 Star" data-en="✦ Star on GitHub">✦ 在 GitHub 上给个 Star</a>
       </div>
 
-      <div class="pillars">
-        <article class="pillar">
-          <div class="pillar-num">01 / HARDWARE</div>
-          <h3 data-zh="纯 Rust 零 C 驱动 · 1 秒秒退原厂" data-en="Pure Rust Driver · ~1s Instant Exit">纯 Rust 零 C 驱动 · 1 秒秒退原厂</h3>
-          <p data-zh="交叉编译为 armv7-unknown-linux-musleabihf 静态单文件（2.0 MB），直连 /dev/fb0 与 mxcfb 实现无黑闪 GC16 局刷，兼容 PagePress 压感翻页键、DRV2667 压电点震与翻盖磁吸休眠。借鉴 KOReader 快速挂起机制，配合 EVIOCGRAB 独占触控，退出时无需重启原厂界面，1 秒无缝回到书库。" data-en="Compiles to a 2.0 MB static ARMv7 binary with zero C dependencies. Drives /dev/fb0 mxcfb directly for crisp non-flashing GC16 partial refresh, fsr_keypad PagePress haptics, and Hall lid sleep. Uses KOReader-style fast suspend with EVIOCGRAB so exiting returns to Kindle Home in ~1 second without the reboot splash.">交叉编译为 armv7-unknown-linux-musleabihf 静态单文件（2.0 MB），直连 /dev/fb0 与 mxcfb 实现无黑闪 GC16 局刷，兼容 PagePress 压感翻页键、DRV2667 压电点震与翻盖磁吸休眠。借鉴 KOReader 快速挂起机制，配合 EVIOCGRAB 独占触控，退出时无需重启原厂界面，1 秒无缝回到书库。</p>
-        </article>
+      <ul class="facts-line">
+        <li data-zh="2.0 MB 零 C 依赖" data-en="2.0 MB Zero-C Binary">2.0 MB 零 C 依赖</li>
+        <li data-zh="1 秒秒退原厂" data-en="~1s Instant Exit">1 秒秒退原厂</li>
+        <li data-zh="扫码传书 &amp; 离线词典" data-en="QR Transfer &amp; StarDict">扫码传书 &amp; 离线词典</li>
+      </ul>
 
-        <article class="pillar">
-          <div class="pillar-num">02 / TYPOGRAPHY</div>
-          <h3 data-zh="纸书级中文排版 · 8 大格式通读" data-en="Book-grade CJK Typesetting · 8 Formats">纸书级中文排版 · 8 大格式通读</h3>
-          <p data-zh="采用 ttf-parser 按需光栅化（彻底告别高内存 OOM），支持标点挤压与避头尾、中西文光学间距、可视化中文选字器与跨字库自动补字（解决韩文与生僻装饰符缺字）。原生支持 EPUB、PDF（文字重排/扫描懒加载）、CBZ 漫画、MOBI、AZW3、FB2、TXT 智能分段与 Markdown。" data-en="Uses on-demand ttf-parser rasterization (18–40 MB RSS) with CJK punctuation squeeze, optical Latin/CJK spacing, visual localized font picker, and automatic sibling/system fallback chaining. Natively reads EPUB, PDF (reflow & scan pages), CBZ, MOBI, AZW3, FB2, smart-parsed TXT, and Markdown.">采用 ttf-parser 按需光栅化（彻底告别高内存 OOM），支持标点挤压与避头尾、中西文光学间距、可视化中文选字器与跨字库自动补字（解决韩文与生僻装饰符缺字）。原生支持 EPUB、PDF（文字重排/扫描懒加载）、CBZ 漫画、MOBI、AZW3、FB2、TXT 智能分段与 Markdown。</p>
-        </article>
-
-        <article class="pillar">
-          <div class="pillar-num">03 / COMPANION</div>
-          <h3 data-zh="无线伴侣 · 离线词典 · 双向文件管理" data-en="Wireless Companion · StarDict · File Manager">无线伴侣 · 离线词典 · 双向文件管理</h3>
-          <p data-zh="启动脚本自动放行 wlan0 的 8088 端口防火墙并显示实时 Wi-Fi 状态与开关。手机扫码即可上传书籍/字体/壁纸/词典、检索全书、批注书摘与调校触控校准；机身自带 5 栏文件管理与纯 Rust StarDict（.dict.dz 分块随机解压）离线查词。" data-en="Launchers automatically manage iptables port 8088 on wlan0 with live Wi-Fi status and toggles. Scan the QR code on your phone to upload assets, search the active book, annotate highlights, and calibrate touch. Includes an on-device file manager and pure-Rust StarDict (.dict.dz) offline dictionary lookup.">启动脚本自动放行 wlan0 的 8088 端口防火墙并显示实时 Wi-Fi 状态与开关。手机扫码即可上传书籍/字体/壁纸/词典、检索全书、批注书摘与调校触控校准；机身自带 5 栏文件管理与纯 Rust StarDict（.dict.dz 分块随机解压）离线查词。</p>
-        </article>
-
-        <article class="pillar">
-          <div class="pillar-num">04 / ECOSYSTEM</div>
-          <h3 data-zh="休眠美学 · 双系统无痛共存" data-en="Sleep Art · Dual-boot Harmony">休眠美学 · 双系统无痛共存</h3>
-          <p data-zh="内置 3 张纯灰阶不透明 1072×1448 水墨壁纸（远山、竹影、藏书票），同时支持透明 PNG 叠加、当前书封面与每日书摘日历看板。所有文件均位于 /mnt/us/，不修改任何系统分区；可一键直切 VoyagerOS（Android 8.1）运行微信读书。" data-en="Ships with 3 opaque 1072×1448 grayscale ink wallpapers plus transparent PNG overlay, book cover, and daily quote dashboard modes. Everything lives in /mnt/us/ with zero system partition edits, supporting one-tap handoff to VoyagerOS (Android 8.1) for WeRead.">内置 3 张纯灰阶不透明 1072×1448 水墨壁纸（远山、竹影、藏书票），同时支持透明 PNG 叠加、当前书封面与每日书摘日历看板。所有文件均位于 /mnt/us/，不修改任何系统分区；可一键直切 VoyagerOS（Android 8.1）运行微信读书。</p>
-        </article>
-      </div>
-
-      <div class="specs-grid" role="list">
-        <div class="spec-cell" role="listitem">
-          <div class="spec-val">2.0 MB</div>
-          <div class="spec-label" data-zh="ARMv7 musl 静态 stripped 二进制" data-en="ARMv7 musl static stripped binary">ARMv7 musl 静态 stripped 二进制</div>
-        </div>
-        <div class="spec-cell" role="listitem">
-          <div class="spec-val">18–40 MB</div>
-          <div class="spec-label" data-zh="ttf-parser 按需光栅化内存占用（RSS）" data-en="On-demand ttf-parser RSS footprint">ttf-parser 按需光栅化内存占用（RSS）</div>
-        </div>
-        <div class="spec-cell" role="listitem">
-          <div class="spec-val">~1 sec</div>
-          <div class="spec-label" data-zh="暂停/恢复桌面，无缝退回原厂书库" data-en="Pause/resume desktop, instant Home return">暂停/恢复桌面，无缝退回原厂书库</div>
-        </div>
-        <div class="spec-cell" role="listitem">
-          <div class="spec-val">0</div>
-          <div class="spec-label" data-zh="C 运行时依赖 & 系统分区修改" data-en="C dependencies & partition edits">C 运行时依赖 & 系统分区修改</div>
-        </div>
-        <div class="spec-cell" role="listitem">
-          <div class="spec-val">8+ Formats</div>
-          <div class="spec-label" data-zh="EPUB · PDF · CBZ · MOBI · AZW3 · FB2 · TXT · MD" data-en="EPUB · PDF · CBZ · MOBI · AZW3 · FB2 · TXT · MD">EPUB · PDF · CBZ · MOBI · AZW3 · FB2 · TXT · MD</div>
-        </div>
-        <div class="spec-cell" role="listitem">
-          <div class="spec-val">FW 5.13.6</div>
-          <div class="spec-label" data-zh="Kindle Voyage 第 7 代真机验证" data-en="Verified on Kindle Voyage (7th gen)">Kindle Voyage 第 7 代真机验证</div>
-        </div>
-      </div>
+      <nav class="signpost" aria-label="Quick sheets">
+        <button class="sign-btn" type="button" data-open-sheet="sheet-install" data-zh="• 安装教程" data-en="• Install steps">• 安装教程</button>
+        <button class="sign-btn" type="button" data-open-sheet="sheet-features" data-zh="• 功能与规格" data-en="• Features &amp; specs">• 功能与规格</button>
+        <button class="sign-btn" type="button" data-open-sheet="sheet-changelog" data-zh="• 更新日志 v0.1.0" data-en="• Changelog v0.1.0">• 更新日志 v0.1.0</button>
+        <a class="sign-btn" href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener" data-zh="• GitHub 源码" data-en="• Source code">• GitHub 源码</a>
+      </nav>
     </div>
-  </section>
+  </main>
 
-  <!-- INSTALL -->
-  <section id="install" class="section">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="eyebrow">STEPS</p>
-        <h2 data-zh="安装步骤" data-en="Installation">安装步骤</h2>
-        <p class="section-lede" data-zh="三种方式结果一致：推荐书库直启（Universal Hotfix）或 KUAL 插件，也可以直接从源码交叉编译。" data-en="All three paths give you the same single-binary reader. Use Universal Hotfix for one-tap library launch, KUAL, or build from source.">三种方式结果一致：推荐书库直启（Universal Hotfix）或 KUAL 插件，也可以直接从源码交叉编译。</p>
+  <!-- Bottom-left minimal controls -->
+  <div class="bottom-left">
+    <button id="motion-toggle" class="mini-btn" type="button" aria-pressed="false" title="暂停/恢复动画">⏸</button>
+    <button id="screen-next-btn" class="mini-btn" type="button" data-zh="↻ 切换画面" data-en="↻ Next screen">↻ 切换画面</button>
+  </div>
+
+  <!-- Bottom-right muted disclaimer -->
+  <p class="bottom-right" data-zh="独立开源社区项目，与 Amazon、腾讯均无关联 · Apache-2.0 / MIT" data-en="Independent open-source project, not affiliated with Amazon or Tencent · Apache-2.0 / MIT">独立开源社区项目，与 Amazon、腾讯均无关联 · Apache-2.0 / MIT</p>
+</div>
+
+<!-- Sheet: Install -->
+<div id="sheet-install" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="sheet-install-title">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2 id="sheet-install-title" data-zh="安装与部署" data-en="Install &amp; Deploy">安装与部署</h2>
+      <button class="sheet-close" type="button" data-close-sheet aria-label="Close">×</button>
+    </div>
+    <div class="sheet-body">
+      <div class="tabs" role="tablist">
+        <button class="tab-btn" type="button" role="tab" aria-selected="true" data-tab="t-hotfix" data-zh="书库直启 (Folio.sh)" data-en="Library (Folio.sh)">书库直启 (Folio.sh)</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-kual" data-zh="KUAL 插件" data-en="KUAL Extension">KUAL 插件</button>
+        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-src" data-zh="源码编译" data-en="Build from Source">源码编译</button>
       </div>
 
-      <div class="tabs" role="tablist" aria-label="Install method">
-        <button class="tab-btn" type="button" role="tab" aria-selected="true" data-tab="tab-hotfix" data-zh="方式一 · 书库直启（Folio.sh）" data-en="Option 1 · Library Launch (Folio.sh)">方式一 · 书库直启（Folio.sh）</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="tab-kual" data-zh="方式二 · KUAL 插件" data-en="Option 2 · KUAL Extension">方式二 · KUAL 插件</button>
-        <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="tab-source" data-zh="方式三 · 源码交叉编译" data-en="Option 3 · Build from Source">方式三 · 源码交叉编译</button>
-      </div>
-
-      <div id="tab-hotfix" class="tab-panel" role="tabpanel">
-        <div class="steps">
-          <div class="step-card">
-            <div class="step-num">01</div>
-            <div>
-              <h3 data-zh="准备已越狱的 Kindle Voyage" data-en="Prepare a jailbroken Kindle Voyage">准备已越狱的 Kindle Voyage</h3>
-              <p data-zh="需已完成越狱并具备运行 .sh 脚本能力（例如 Universal Hotfix / sh_integration，常见固件如 5.13.6）。" data-en="Requires a jailbroken Kindle Voyage with .sh launcher support (e.g. Universal Hotfix / sh_integration, tested on FW 5.13.6).">需已完成越狱并具备运行 .sh 脚本能力（例如 Universal Hotfix / sh_integration，常见固件如 5.13.6）。</p>
-            </div>
+      <div id="t-hotfix" class="tab-panel">
+        <div class="step-row">
+          <div class="step-badge">01</div>
+          <div>
+            <h3 data-zh="准备已越狱的 Kindle Voyage" data-en="Jailbroken Kindle Voyage">准备已越狱的 Kindle Voyage</h3>
+            <p data-zh="具备 .sh 脚本运行能力即可（如 Universal Hotfix / sh_integration），实测固件 5.13.6，零改动原厂分区。" data-en="Requires .sh launcher support (e.g. Universal Hotfix / sh_integration). Tested on FW 5.13.6 with zero partition edits.">具备 <code>.sh</code> 脚本运行能力即可（如 Universal Hotfix / <code>sh_integration</code>），实测固件 <code>5.13.6</code>，零改动原厂分区。</p>
           </div>
-          <div class="step-card">
-            <div class="step-num">02</div>
-            <div>
-              <h3 data-zh="拷贝 Folio.sh 与运行目录" data-en="Copy Folio.sh and the folio directory">拷贝 Folio.sh 与运行目录</h3>
-              <p data-zh="通过 USB 连接电脑，将打包产物 dist/kindle/Folio.sh 放入 documents/，并将 dist/kindle/folio/ 放入 Kindle 根目录；同时可将开源中文字体（如霞鹜新晰黑、霞鹜新致宋、霞鹜文楷）放入 folio/fonts/。" data-en="Connect via USB, copy dist/kindle/Folio.sh into documents/ and dist/kindle/folio/ to the Kindle root. Optionally place open-source fonts (e.g. LXGW NeoXiHei / NeoZhiSong / WenKai) into folio/fonts/.">通过 USB 连接电脑，将打包产物 <code>dist/kindle/Folio.sh</code> 放入 <code>documents/</code>，并将 <code>dist/kindle/folio/</code> 放入 Kindle 根目录；同时可将开源中文字体（如霞鹜新晰黑、霞鹜新致宋、霞鹜文楷）放入 <code>folio/fonts/</code>。</p>
-              <div class="code-box">
-                <pre><code>/mnt/us/documents/Folio.sh
+        </div>
+        <div class="step-row">
+          <div class="step-badge">02</div>
+          <div>
+            <h3 data-zh="拷入 Folio.sh 与目录" data-en="Copy Folio.sh &amp; folio/">拷入 Folio.sh 与目录</h3>
+            <div class="code-box">
+              <pre><code>/mnt/us/documents/Folio.sh
 /mnt/us/folio/bin/folio
 /mnt/us/folio/{books,fonts,wallpapers,dicts,logs}/</code></pre>
-                <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
-              </div>
+              <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
             </div>
           </div>
-          <div class="step-card">
-            <div class="step-num">03</div>
-            <div>
-              <h3 data-zh="安全弹出，在书库点击「Folio · 素笺」" data-en="Eject safely and tap “Folio” in Library">安全弹出，在书库点击「Folio · 素笺」</h3>
-              <p data-zh="弹出 USB 后等待书库索引刷新，点击「Folio · 素笺」即可启动；使用期间按需用「无线传书」从手机扫码传书。完整排障指南见仓库 docs/DEPLOY_VOYAGE.md。" data-en="Eject safely and launch “Folio” from your library. Use Wireless Companion anytime to upload books from your phone. Full guide lives in docs/DEPLOY_VOYAGE.md.">弹出 USB 后等待书库索引刷新，点击「Folio · 素笺」即可启动；使用期间按需用「无线传书」从手机扫码传书。完整排障指南见仓库 <a href="https://github.com/Bdarno/Folio/blob/main/docs/DEPLOY_VOYAGE.md" target="_blank" rel="noopener">docs/DEPLOY_VOYAGE.md</a>。</p>
-            </div>
+        </div>
+        <div class="step-row">
+          <div class="step-badge">03</div>
+          <div>
+            <h3 data-zh="安全弹出，书库点击「Folio · 素笺」" data-en="Eject &amp; launch from Library">安全弹出，书库点击「Folio · 素笺」</h3>
+            <p data-zh="推荐把霞鹜新晰黑 / 新致宋 / 文楷放入 folio/fonts/，退出约 1 秒无痛回到原厂桌面。" data-en="Drop open-source CJK fonts (e.g. LXGW NeoXiHei/NeoZhiSong/WenKai) into folio/fonts/. Exit returns to stock Home in ~1s.">推荐把霞鹜新晰黑 / 新致宋 / 文楷放入 <code>folio/fonts/</code>，退出约 1 秒无痛回到原厂桌面。</p>
           </div>
         </div>
       </div>
 
-      <div id="tab-kual" class="tab-panel" role="tabpanel" hidden>
-        <div class="steps">
-          <div class="step-card">
-            <div class="step-num">01</div>
-            <div>
-              <h3 data-zh="拷贝 KUAL 插件目录" data-en="Copy the KUAL extension folder">拷贝 KUAL 插件目录</h3>
-              <p data-zh="将打包产物 dist/kindle/extensions/folio/ 整体复制到 Kindle 的 /mnt/us/extensions/folio/。" data-en="Copy dist/kindle/extensions/folio/ directly into /mnt/us/extensions/folio/ on your Kindle.">将打包产物 <code>dist/kindle/extensions/folio/</code> 整体复制到 Kindle 的 <code>/mnt/us/extensions/folio/</code>。</p>
-              <div class="code-box">
-                <pre><code>COPYFILE_DISABLE=1 cp -r dist/kindle/extensions/folio /Volumes/Kindle/extensions/</code></pre>
-                <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
-              </div>
+      <div id="t-kual" class="tab-panel" hidden>
+        <div class="step-row">
+          <div class="step-badge">01</div>
+          <div>
+            <h3 data-zh="复制 KUAL 插件目录" data-en="Copy KUAL folder">复制 KUAL 插件目录</h3>
+            <div class="code-box">
+              <pre><code>COPYFILE_DISABLE=1 cp -r dist/kindle/extensions/folio /Volumes/Kindle/extensions/</code></pre>
+              <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
             </div>
           </div>
-          <div class="step-card">
-            <div class="step-num">02</div>
-            <div>
-              <h3 data-zh="打开 KUAL → Folio · 素笺" data-en="Open KUAL → Folio">打开 KUAL → Folio · 素笺</h3>
-              <p data-zh="包含启动阅读器、无线伴侣直达、硬件自检（--probe）、切换 VoyagerOS 安卓系统与紧急恢复原厂界面五个入口。" data-en="Provides five entries: Launch Reader, Wireless Companion, Hardware Probe (--probe), Switch to VoyagerOS, and Restore Kindle GUI.">包含启动阅读器、无线伴侣直达、硬件自检（<code>--probe</code>）、切换 VoyagerOS 安卓系统与紧急恢复原厂界面五个入口。</p>
-            </div>
+        </div>
+        <div class="step-row">
+          <div class="step-badge">02</div>
+          <div>
+            <h3 data-zh="打开 KUAL → Folio · 素笺" data-en="Open KUAL → Folio">打开 KUAL → Folio · 素笺</h3>
+            <p data-zh="内置启动阅读器、无线伴侣、硬件自检（--probe）、切换 VoyagerOS 与恢复原厂界面五个入口。" data-en="Includes Launch, Wireless Companion, Hardware Probe, VoyagerOS handoff, and Restore GUI.">内置启动阅读器、无线伴侣、硬件自检（<code>--probe</code>）、切换 VoyagerOS 与恢复原厂界面五个入口。</p>
           </div>
         </div>
       </div>
 
-      <div id="tab-source" class="tab-panel" role="tabpanel" hidden>
-        <div class="steps">
-          <div class="step-card">
-            <div class="step-num">01</div>
-            <div>
-              <h3 data-zh="克隆仓库并运行桌面模拟器与检查" data-en="Clone, check, and preview on desktop">克隆仓库并运行桌面模拟器与检查</h3>
-              <p data-zh="无需 Kindle 真机即可在 macOS / Linux 上完整调试排版、翻页动画与无线伴侣。" data-en="Develop and test typography, animations, and the wireless companion directly on macOS or Linux.">无需 Kindle 真机即可在 macOS / Linux 上完整调试排版、翻页动画与无线伴侣。</p>
-              <div class="code-box">
-                <pre><code>git clone https://github.com/Bdarno/Folio.git
+      <div id="t-src" class="tab-panel" hidden>
+        <div class="step-row">
+          <div class="step-badge">01</div>
+          <div>
+            <h3 data-zh="运行桌面检查与模拟器" data-en="Check &amp; desktop sim">运行桌面检查与模拟器</h3>
+            <div class="code-box">
+              <pre><code>git clone https://github.com/Bdarno/Folio.git
 cd Folio
 make check
 make window</code></pre>
-                <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
-              </div>
+              <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
             </div>
           </div>
-          <div class="step-card">
-            <div class="step-num">02</div>
-            <div>
-              <h3 data-zh="交叉编译并打包 ARMv7 单文件" data-en="Cross-compile & package static ARMv7 binary">交叉编译并打包 ARMv7 单文件</h3>
-              <p data-zh="使用 cargo-zigbuild 生成 2.0 MB 零 C 依赖静态 stripped 二进制并输出到 dist/kindle/。" data-en="Build the 2.0 MB zero-C static stripped binary using cargo-zigbuild into dist/kindle/.">使用 <code>cargo-zigbuild</code> 生成 2.0 MB 零 C 依赖静态 stripped 二进制并输出到 <code>dist/kindle/</code>。</p>
-              <div class="code-box">
-                <pre><code>rustup target add armv7-unknown-linux-musleabihf
+        </div>
+        <div class="step-row">
+          <div class="step-badge">02</div>
+          <div>
+            <h3 data-zh="交叉编译 ARMv7 静态二进制" data-en="Cross-compile static ARMv7 binary">交叉编译 ARMv7 静态二进制</h3>
+            <div class="code-box">
+              <pre><code>rustup target add armv7-unknown-linux-musleabihf
 cargo install cargo-zigbuild
 make package-kindle</code></pre>
-                <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
-              </div>
+              <button class="copy-btn" type="button" data-zh="复制" data-en="Copy">复制</button>
             </div>
           </div>
         </div>
       </div>
     </div>
-  </section>
+  </div>
+</div>
 
-  <!-- FAQ -->
-  <section id="faq" class="section section-alt">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="eyebrow">GOOD TO KNOW</p>
-        <h2 data-zh="注意事项" data-en="Good to know">注意事项</h2>
-      </div>
-
-      <div class="faq-list">
-        <details class="faq-item">
-          <summary data-zh="点「退出原厂」会重启 Kindle 吗？" data-en="Does tapping Exit reboot the Kindle?">点「退出原厂」会重启 Kindle 吗？</summary>
-          <div class="faq-body">
-            <p data-zh="不会。新版启动器默认使用快速挂起模式（暂停 awesome 窗口管理器、隐藏 pillow 状态栏，并通过 EVIOCGRAB 独占触控与压感键），不会停掉或重启 lab126_gui。点「退出原厂」约 1 秒就能直接回到原厂书库，不再出现树和进度条画面。" data-en="No. The launcher defaults to fast suspend mode (pausing awesome WM, hiding pillow chrome, and grabbing touch/keypad via EVIOCGRAB) instead of stopping lab126_gui. Exiting returns to Kindle Home in ~1 second without any tree/progress-bar splash.">不会。新版启动器默认使用快速挂起模式（暂停 <code>awesome</code> 窗口管理器、隐藏 <code>pillow</code> 状态栏，并通过 <code>EVIOCGRAB</code> 独占触控与压感键），不会停掉或重启 <code>lab126_gui</code>。点「退出原厂」约 1 秒就能直接回到原厂书库，不再出现树和进度条画面。</p>
-          </div>
-        </details>
-
-        <details class="faq-item">
-          <summary data-zh="为什么无线伴侣扫码连不上？怎么连新的 Wi-Fi？" data-en="Why can’t my phone reach Wireless Companion, and how do I join a new Wi-Fi?">为什么无线伴侣扫码连不上？怎么连新的 Wi-Fi？</summary>
-          <div class="faq-body">
-            <p data-zh="Kindle 原生防火墙默认会拦截 wlan0 的入站连接。新版 Folio.sh / folio_kual.sh 会在启动时自动临时放行 TCP 8088 端口并在退出时撤销。确保手机与 Kindle 在同一可信 Wi-Fi 下，且「无线伴侣」顶部显示「Wi-Fi 已连」。" data-en="Kindle's iptables firewall blocks inbound TCP on wlan0 by default. Folio's launchers now temporarily open port 8088 during a session and close it on exit. Make sure both devices share the same trusted Wi-Fi.">Kindle 原生防火墙默认会拦截 <code>wlan0</code> 的入站连接。新版 <code>Folio.sh</code> / <code>folio_kual.sh</code> 会在启动时自动临时放行 TCP <code>8088</code> 端口并在退出时撤销。确保手机与 Kindle 在同一可信 Wi-Fi 下，且「无线伴侣」顶部显示「Wi-Fi 已连」。</p>
-            <p data-zh="如需连接新 Wi-Fi 输入密码，直接点「退出原厂」（约 1 秒）去原厂系统连一次即可；Folio 无线伴侣页面底部提供开关 Wi-Fi（重连已保存网络）和刷新网络按钮。" data-en="To join a new password-protected Wi-Fi, exit to stock Home (~1s) once to enter the password. Wireless Companion provides on-screen Wi-Fi toggle and refresh buttons for saved networks.">如需连接新 Wi-Fi 输入密码，直接点「退出原厂」（约 1 秒）去原厂系统连一次即可；Folio 无线伴侣页面底部提供开关 Wi-Fi（重连已保存网络）和刷新网络按钮。</p>
-          </div>
-        </details>
-
-        <details class="faq-item">
-          <summary data-zh="为什么字体这么流畅省内存，还不显示方框？" data-en="Why is memory usage so low without tofu boxes?">为什么字体这么流畅省内存，还不显示方框？</summary>
-          <div class="faq-body">
-            <p data-zh="Folio 使用纯 Rust ttf-parser + ab_glyph_rasterizer 按需光栅化，而不是一次性把整个中文字库轮廓解压进堆内存，因此 RSS 从数百 MB 降到了 18–40 MB。遇到装饰符（如 ❀）或韩文等当前主字体缺失的字符时，会自动通过懒加载回退链调用同目录兄弟字体（如霞鹜文楷）与 Kindle 系统字库。" data-en="Folio uses on-demand ttf-parser + ab_glyph_rasterizer instead of pre-parsing entire CJK fonts onto the heap, cutting RSS from hundreds of MB to 18–40 MB. Missing glyphs (like ornaments or Hangul) automatically fall back lazily to sibling local fonts and Kindle system fonts.">Folio 使用纯 Rust <code>ttf-parser</code> + <code>ab_glyph_rasterizer</code> 按需光栅化，而不是一次性把整个中文字库轮廓解压进堆内存，因此 RSS 从数百 MB 降到了 18–40 MB。遇到装饰符（如 <code>❀</code>）或韩文等当前主字体缺失的字符时，会自动通过懒加载回退链调用同目录兄弟字体（如霞鹜文楷）与 Kindle 系统字库。</p>
-          </div>
-        </details>
-
-        <details class="faq-item">
-          <summary data-zh="怎么完全卸载或恢复原厂界面？" data-en="How do I uninstall or recover?">怎么完全卸载或恢复原厂界面？</summary>
-          <div class="faq-body">
-            <p data-zh="直接删除 Kindle 上的 /mnt/us/documents/Folio.sh 与 /mnt/us/extensions/folio/（及可选的 /mnt/us/folio/）即可彻底卸载，原厂系统与原有书籍零影响。若异常退出导致画面停留，可在 KUAL 点击「恢复 Kindle 原生界面」。" data-en="Simply delete /mnt/us/documents/Folio.sh and /mnt/us/extensions/folio/ (plus optional /mnt/us/folio/). Stock OS and books are completely untouched. Use “Restore Kindle GUI” in KUAL if ever needed.">直接删除 Kindle 上的 <code>/mnt/us/documents/Folio.sh</code> 与 <code>/mnt/us/extensions/folio/</code>（及可选的 <code>/mnt/us/folio/</code>）即可彻底卸载，原厂系统与原有书籍零影响。若异常退出导致画面停留，可在 KUAL 点击「恢复 Kindle 原生界面」。</p>
-          </div>
-        </details>
-      </div>
+<!-- Sheet: Features & FAQ -->
+<div id="sheet-features" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="sheet-features-title">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2 id="sheet-features-title" data-zh="核心特性与常见问题" data-en="Features &amp; FAQ">核心特性与常见问题</h2>
+      <button class="sheet-close" type="button" data-close-sheet aria-label="Close">×</button>
     </div>
-  </section>
-
-  <!-- CHANGELOG -->
-  <section id="changelog" class="section">
-    <div class="wrap">
-      <div class="section-head">
-        <p class="eyebrow">CHANGELOG</p>
-        <h2 data-zh="更新日志" data-en="Changelog">更新日志</h2>
-      </div>
-
-      <article class="release-card">
-        <div class="release-meta">
-          <span class="release-tag">v0.1.0</span>
-          <span class="release-date">2026-12-30</span>
+    <div class="sheet-body">
+      <div class="feat-grid">
+        <div class="feat-card">
+          <span class="feat-tag tag-coral">01 / HARDWARE</span>
+          <h3 data-zh="纯 Rust 零 C 驱动" data-en="Zero-C Rust Driver">纯 Rust 零 C 驱动</h3>
+          <p data-zh="2.0 MB 静态二进制，直连 /dev/fb0 非黑闪 GC16 局刷、PagePress 压感键、DRV2667 震动与翻盖休眠，EVIOCGRAB 独占触控。" data-en="2.0 MB static binary driving /dev/fb0 GC16 refresh, PagePress haptics, Hall sleep, and EVIOCGRAB touch.">2.0 MB 静态二进制，直连 <code>/dev/fb0</code> 非黑闪 GC16 局刷、PagePress 压感键、DRV2667 震动与翻盖休眠，<code>EVIOCGRAB</code> 独占触控。</p>
         </div>
-        <h3 data-zh="首个公开开源版本 · Kindle Voyage（FW 5.13.6）真机验证" data-en="Initial Open-Source Release · Verified on Kindle Voyage (FW 5.13.6)">首个公开开源版本 · Kindle Voyage（FW 5.13.6）真机验证</h3>
-        <ul>
-          <li data-zh="纯 Rust 静态 ARMv7 单文件（2.0 MB），零 C 依赖，直连 /dev/fb0 mxcfb 非黑闪 GC16 局刷、fsr_keypad 压感键、DRV2667 压电点震与翻盖磁吸休眠。" data-en="2.0 MB static ARMv7 binary with zero C deps driving /dev/fb0 mxcfb GC16 partial refresh, fsr_keypad, DRV2667 haptics, and Hall lid sleep.">纯 Rust 静态 ARMv7 单文件（2.0 MB），零 C 依赖，直连 <code>/dev/fb0</code> <code>mxcfb</code> 非黑闪 GC16 局刷、<code>fsr_keypad</code> 压感键、DRV2667 压电点震与翻盖磁吸休眠。</li>
-          <li data-zh="ttf-parser + ab_glyph_rasterizer 按需字体引擎（18–40 MB RSS），可视化中文选字器、跨字库懒加载回退（含韩文与 ❀ 等装饰符号）、以及 8 种电子书格式解析。" data-en="On-demand ttf-parser + ab_glyph_rasterizer engine (18–40 MB RSS), visual Chinese font picker, lazy multilingual/symbol fallback, and 8 ebook formats."><code>ttf-parser</code> + <code>ab_glyph_rasterizer</code> 按需字体引擎（18–40 MB RSS），可视化中文选字器、跨字库懒加载回退（含韩文与 <code>❀</code> 等装饰符号）、以及 8 种电子书格式解析。</li>
-          <li data-zh="KOReader 式快速挂起 + EVIOCGRAB 独占触控，实现约 1 秒无缝退回原厂书库；支持目录及全部列表的上下/左右滑动翻页。" data-en="KOReader-style fast suspend + EVIOCGRAB for ~1s instant return to Kindle Home, plus vertical & horizontal swipe paging across all lists.">KOReader 式快速挂起 + <code>EVIOCGRAB</code> 独占触控，实现约 1 秒无缝退回原厂书库；支持目录及全部列表的上下/左右滑动翻页。</li>
-          <li data-zh="无线伴侣自动放行 wlan0 8088 端口防火墙，内置实时 Wi-Fi 状态与开关、手机端文件管理、全书搜索、书摘批注与 StarDict 离线词典。" data-en="Wireless Companion opens wlan0 port 8088 automatically, adds live Wi-Fi status/toggle, file management, book search, annotations, and StarDict offline lookup.">无线伴侣自动放行 <code>wlan0</code> <code>8088</code> 端口防火墙，内置实时 Wi-Fi 状态与开关、手机端文件管理、全书搜索、书摘批注与 StarDict 离线词典。</li>
-          <li data-zh="内置 3 张 1072×1448 全屏不透明纯灰阶水墨壁纸，支持一键切换 VoyagerOS（Android 8.1）双系统。" data-en="Ships with 3 opaque 1072×1448 grayscale ink wallpapers and optional one-tap VoyagerOS (Android 8.1) dual-boot handoff.">内置 3 张 1072×1448 全屏不透明纯灰阶水墨壁纸，支持一键切换 VoyagerOS（Android 8.1）双系统。</li>
-        </ul>
-      </article>
-    </div>
-  </section>
-</main>
+        <div class="feat-card">
+          <span class="feat-tag tag-cobalt">02 / TYPOGRAPHY</span>
+          <h3 data-zh="纸书排版 · 8 大格式" data-en="CJK Typesetting · 8 Formats">纸书排版 · 8 大格式</h3>
+          <p data-zh="ttf-parser 按需光栅化（18–40 MB RSS），标点挤压/避头尾、中文选字器与跨字库补字；支持 EPUB/PDF/CBZ/MOBI/AZW3/FB2/TXT/MD。" data-en="On-demand ttf-parser (18–40 MB RSS), optical CJK spacing, visual font picker, fallback chaining, and 8 ebook formats."><code>ttf-parser</code> 按需光栅化（18–40 MB RSS），标点挤压/避头尾、中文选字器与跨字库补字；支持 EPUB/PDF/CBZ/MOBI/AZW3/FB2/TXT/MD。</p>
+        </div>
+        <div class="feat-card">
+          <span class="feat-tag tag-mint">03 / COMPANION</span>
+          <h3 data-zh="无线伴侣 · 离线词典" data-en="QR Companion &amp; StarDict">无线伴侣 · 离线词典</h3>
+          <p data-zh="自动放行 wlan0 8088 端口，实时 Wi-Fi 状态开关；手机扫码传书、搜全书、批注书摘、StarDict 离线查词与 5 栏文件管理。" data-en="Auto-opens port 8088 on wlan0 with live Wi-Fi toggle, phone QR upload, search, annotations, and StarDict lookup.">自动放行 <code>wlan0</code> <code>8088</code> 端口，实时 Wi-Fi 状态开关；手机扫码传书、搜全书、批注书摘、StarDict 离线查词与 5 栏文件管理。</p>
+        </div>
+        <div class="feat-card">
+          <span class="feat-tag tag-berry">04 / DUAL-BOOT</span>
+          <h3 data-zh="休眠美学 · 双系统共存" data-en="Sleep Art &amp; VoyagerOS">休眠美学 · 双系统共存</h3>
+          <p data-zh="3 张纯灰阶不透明水墨壁纸 + 每日书摘日历看板，零改分区；可一键切入 VoyagerOS（Android 8.1）运行微信读书。" data-en="3 opaque ink wallpapers + daily quote dashboard, zero partition edits, and one-tap VoyagerOS (Android 8.1) handoff.">3 张纯灰阶不透明水墨壁纸 + 每日书摘日历看板，零改分区；可一键切入 VoyagerOS（Android 8.1）运行微信读书。</p>
+        </div>
+      </div>
 
-<footer class="footer">
-  <div class="wrap footer-in">
-    <p style="margin:0" data-zh="独立开源社区项目，与 Amazon、腾讯均无关联。Apache-2.0 OR MIT 许可。" data-en="Independent open-source community project, not affiliated with Amazon or Tencent. Licensed under Apache-2.0 OR MIT.">独立开源社区项目，与 Amazon、腾讯均无关联。Apache-2.0 OR MIT 许可。</p>
-    <div class="footer-links">
-      <a href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener">GitHub</a>
-      <a href="https://github.com/Bdarno/Folio/blob/main/docs/DEPLOY_VOYAGE.md" target="_blank" rel="noopener" data-zh="部署指南" data-en="Deploy Guide">部署指南</a>
-      <a href="https://github.com/Bdarno/Folio/issues" target="_blank" rel="noopener">Issues</a>
+      <div class="faq-mini">
+        <details>
+          <summary data-zh="点「退出原厂」会重启 Kindle 吗？" data-en="Does Exit reboot Kindle?">点「退出原厂」会重启 Kindle 吗？</summary>
+          <p data-zh="不会。默认使用 KOReader 式快速挂起模式（暂停 awesome、隐藏 pillow），退出约 1 秒直达原厂书库，不再出现树和进度条画面。" data-en="No. Fast suspend pauses awesome and hides pillow instead of killing lab126_gui, returning to Home in ~1 second.">不会。默认使用 KOReader 式快速挂起模式（暂停 <code>awesome</code>、隐藏 <code>pillow</code>），退出约 1 秒直达原厂书库，不再出现树和进度条画面。</p>
+        </details>
+        <details>
+          <summary data-zh="怎么连接新的 Wi-Fi 输入密码？" data-en="How to connect a new Wi-Fi?">怎么连接新的 Wi-Fi 输入密码？</summary>
+          <p data-zh="1 秒退回原厂连一次新 Wi-Fi 即可；已保存网络可直接在 Folio「无线伴侣」底部一键开关与刷新。" data-en="Exit to stock Home (~1s) once to enter passwords. Saved networks can be toggled right inside Wireless Companion.">1 秒退回原厂连一次新 Wi-Fi 即可；已保存网络可直接在 Folio「无线伴侣」底部一键开关与刷新。</p>
+        </details>
+        <details>
+          <summary data-zh="如何彻底卸载？" data-en="How to uninstall?">如何彻底卸载？</summary>
+          <p data-zh="直接删除 /mnt/us/documents/Folio.sh 与 /mnt/us/extensions/folio/（及可选的 /mnt/us/folio/）即可，原厂书籍与系统零影响。" data-en="Delete /mnt/us/documents/Folio.sh and /mnt/us/extensions/folio/ (plus optional /mnt/us/folio/). Stock OS stays untouched.">直接删除 <code>/mnt/us/documents/Folio.sh</code> 与 <code>/mnt/us/extensions/folio/</code>（及可选的 <code>/mnt/us/folio/</code>）即可，原厂书籍与系统零影响。</p>
+        </details>
+      </div>
     </div>
   </div>
-</footer>
+</div>
 
+<!-- Sheet: Changelog -->
+<div id="sheet-changelog" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="sheet-changelog-title">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2 id="sheet-changelog-title" data-zh="更新日志 · v0.1.0" data-en="Changelog · v0.1.0">更新日志 · v0.1.0</h2>
+      <button class="sheet-close" type="button" data-close-sheet aria-label="Close">×</button>
+    </div>
+    <div class="sheet-body">
+      <p style="margin:0;font-size:13px;color:var(--g3);font-family:var(--mono)">2026-12-30 · Kindle Voyage (7th gen, FW 5.13.6)</p>
+      <ul class="changelog-list">
+        <li data-zh="2.0 MB 纯 Rust 静态 ARMv7 单文件，直连 /dev/fb0 非黑闪 GC16 局刷、fsr_keypad 与 DRV2667 压电点震。" data-en="2.0 MB static ARMv7 binary with /dev/fb0 GC16 partial refresh, fsr_keypad, and DRV2667 haptics.">2.0 MB 纯 Rust 静态 ARMv7 单文件，直连 <code>/dev/fb0</code> 非黑闪 GC16 局刷、<code>fsr_keypad</code> 与 DRV2667 压电点震。</li>
+        <li data-zh="ttf-parser 按需光栅化（18–40 MB RSS）、可视化中文选字器与跨字库懒加载补字（解决韩文与 ❀ 等装饰符号）。" data-en="On-demand ttf-parser (18–40 MB RSS), visual font picker, and lazy fallback for Hangul and ornaments."><code>ttf-parser</code> 按需光栅化（18–40 MB RSS）、可视化中文选字器与跨字库懒加载补字（解决韩文与 <code>❀</code> 等装饰符号）。</li>
+        <li data-zh="快速挂起 + EVIOCGRAB 实现 1 秒无缝退原厂；目录及全部列表支持上下/左右滑动整页翻页。" data-en="Fast suspend + EVIOCGRAB for ~1s instant exit; vertical and horizontal swipe paging across all lists.">快速挂起 + <code>EVIOCGRAB</code> 实现 1 秒无缝退原厂；目录及全部列表支持上下/左右滑动整页翻页。</li>
+        <li data-zh="无线伴侣自动放行 wlan0 8088 端口并内置实时 Wi-Fi 状态/开关；支持 3 张全屏不透明纯灰阶水墨壁纸。" data-en="Wireless Companion auto-opens port 8088 with live Wi-Fi toggle; ships 3 opaque grayscale ink wallpapers.">无线伴侣自动放行 <code>wlan0</code> <code>8088</code> 端口并内置实时 Wi-Fi 状态/开关；支持 3 张全屏不透明纯灰阶水墨壁纸。</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<div id="mode-veil" class="mode-veil" aria-hidden="true"></div>
+<div id="spark-burst" class="spark-burst" aria-hidden="true"></div>
 <script src="assets/js/site.js"></script>
 </body>
 </html>

@@ -1,55 +1,165 @@
 (function () {
   const SCREENS = [
     {
+      src: "assets/img/sleep_cartoon.webp",
+      isArt: true,
+      zh: "屏幕暗下去，纸页亮起来",
+      en: "Screen dims, paper lights up"
+    },
+    {
       src: "assets/img/screen_reader.png",
-      zh: "纸书阅读 · 中西文混排与标点挤压",
-      en: "Paper-like Reading · CJK & Latin optical spacing"
+      isArt: false,
+      zh: "纸书排版 · 中西文混排",
+      en: "Paper-like CJK typesetting"
     },
     {
       src: "assets/img/screen_home.png",
-      zh: "克制书架 · 最近阅读与 5 键底栏",
-      en: "Calm Bookshelf · Recent read & 5-key dock"
+      isArt: false,
+      zh: "克制书架 · 5 键底栏",
+      en: "Calm shelf & 5-key dock"
     },
     {
       src: "assets/img/screen_menu.png",
-      zh: "阅读菜单 · 前光、反色、波形与翻页动画开关",
-      en: "Quick Menu · Frontlight, invert, waveform & animation"
+      isArt: false,
+      zh: "快捷菜单 · 动画与波形",
+      en: "Quick menu & refresh controls"
     },
     {
       src: "assets/img/screen_fonts.png",
-      zh: "可视化选字器 · 中文命名与风格说明",
-      en: "Visual Font Picker · Localized names & styles"
+      isArt: false,
+      zh: "可视化中文选字器",
+      en: "Visual font picker"
     },
     {
       src: "assets/img/screen_transfer.png",
-      zh: "无线伴侣 · 实时 Wi-Fi 状态与扫码传书",
-      en: "Wireless Companion · Live Wi-Fi status & QR upload"
-    },
-    {
-      src: "assets/img/screen_wallpaper.png",
-      zh: "休眠美学 · 全屏纯灰阶水墨壁纸",
-      en: "Sleep Wallpapers · Full-screen opaque ink art"
+      isArt: false,
+      zh: "无线伴侣 · 扫码传书",
+      en: "QR wireless companion"
     }
   ];
 
+  const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   let currentIndex = 0;
-  let lang = "zh";
-  const savedLang = localStorage.getItem("folio-lang");
-  if (savedLang === "en" || savedLang === "zh") {
-    lang = savedLang;
-  }
 
-  const savedTheme = localStorage.getItem("folio-theme");
-  if (savedTheme === "dark" || savedTheme === "light") {
-    document.documentElement.setAttribute("data-theme", savedTheme);
-  }
+  let lang = localStorage.getItem("folio-lang") === "en" ? "en" : "zh";
+  let visualMode = localStorage.getItem("folio-mode") === "eink" ? "eink" : "color";
+  document.documentElement.setAttribute("data-mode", visualMode);
 
+  const worldEl = document.getElementById("world");
   const screenImg = document.getElementById("voyage-screen");
   const screenWrap = document.getElementById("voyage-screen-wrap");
-  const captionEl = document.getElementById("screen-caption");
-  const pills = Array.from(document.querySelectorAll(".screen-pill"));
+  const captionEl = document.getElementById("voyage-caption");
+  const modeBtn = document.getElementById("mode-toggle");
+  const modeLabel = document.getElementById("mode-label");
+  const starBtn = document.getElementById("star-toggle");
   const langBtn = document.getElementById("lang-toggle");
-  const themeBtn = document.getElementById("theme-toggle");
+  const motionBtn = document.getElementById("motion-toggle");
+  const nextScreenBtn = document.getElementById("screen-next-btn");
+  const modeVeil = document.getElementById("mode-veil");
+  const sparkBurst = document.getElementById("spark-burst");
+  const voyageDevice = document.getElementById("voyage-device");
+
+  const COLOR_PARTICLES = ["#ffd447", "#ff6b4a", "#5ea8ff", "#4cd7a6", "#f472b6", "#c4b5fd"];
+  const EINK_PARTICLES = ["#181816", "#4a4a45", "#70706a", "#9e9d96", "#c9c8c2"];
+
+  function spawnSparkBurst(vx, vy, nextMode) {
+    if (!sparkBurst || reducedMotion) return;
+    const palette = nextMode === "eink" ? EINK_PARTICLES : COLOR_PARTICLES;
+    const count = 12;
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < count; i++) {
+      const dot = document.createElement("span");
+      const angle = (Math.PI * 2 * i) / count + (Math.random() - 0.5) * 0.28;
+      const dist = 54 + Math.random() * 58;
+      const dx = Math.cos(angle) * dist;
+      const dy = Math.sin(angle) * dist;
+      const size = i % 2 === 0 ? 12 + Math.random() * 6 : 6 + Math.random() * 4;
+      dot.className = "burst-dot" + (i % 2 === 0 ? " is-star" : "");
+      dot.style.left = vx + "px";
+      dot.style.top = vy + "px";
+      dot.style.setProperty("--dx", dx.toFixed(1) + "px");
+      dot.style.setProperty("--dy", dy.toFixed(1) + "px");
+      dot.style.setProperty("--sz", size.toFixed(1) + "px");
+      dot.style.setProperty("--rot", (Math.round(Math.random() * 200) - 100) + "deg");
+      dot.style.setProperty("--c", palette[i % palette.length]);
+      frag.appendChild(dot);
+      window.setTimeout(() => dot.remove(), 740);
+    }
+    sparkBurst.appendChild(frag);
+  }
+
+  function updateModeUI() {
+    const isEink = visualMode === "eink";
+    if (modeBtn) modeBtn.setAttribute("aria-pressed", isEink ? "true" : "false");
+    if (modeLabel) {
+      modeLabel.textContent = isEink
+        ? (lang === "zh" ? "彩色多巴胺" : "Color")
+        : (lang === "zh" ? "墨水黑白" : "E-Ink B&W");
+    }
+    if (starBtn) {
+      starBtn.title = isEink
+        ? (lang === "zh" ? "点我点亮彩色世界" : "Light up Color mode")
+        : (lang === "zh" ? "点我切换 Kindle 墨水黑白" : "Switch to Kindle E-Ink B&W");
+    }
+  }
+
+  function applyMode(nextMode, originEl, ev) {
+    visualMode = nextMode;
+    localStorage.setItem("folio-mode", visualMode);
+
+    if (starBtn && !reducedMotion) {
+      starBtn.classList.remove("spin");
+      void starBtn.offsetWidth;
+      starBtn.classList.add("spin");
+    }
+
+    if (modeVeil && !reducedMotion) {
+      let vx = window.innerWidth * 0.5;
+      let vy = 48;
+      if (ev && typeof ev.clientX === "number" && (ev.clientX > 0 || ev.clientY > 0)) {
+        vx = ev.clientX;
+        vy = ev.clientY;
+      } else if (originEl) {
+        const rect = originEl.getBoundingClientRect();
+        vx = rect.left + rect.width / 2;
+        vy = rect.top + rect.height / 2;
+      }
+      modeVeil.style.setProperty("--vx", vx + "px");
+      modeVeil.style.setProperty("--vy", vy + "px");
+      modeVeil.classList.remove("sweeping", "is-color", "is-eink");
+      modeVeil.classList.add(nextMode === "eink" ? "is-eink" : "is-color");
+      void modeVeil.offsetWidth;
+      modeVeil.classList.add("sweeping");
+      spawnSparkBurst(vx, vy, nextMode);
+    }
+
+    window.setTimeout(() => {
+      document.documentElement.setAttribute("data-mode", visualMode);
+      updateModeUI();
+    }, reducedMotion ? 0 : 130);
+  }
+
+  function updateCaption() {
+    if (!captionEl) return;
+    const item = SCREENS[currentIndex];
+    captionEl.textContent = lang === "zh" ? item.zh : item.en;
+  }
+
+  function showScreen(idx) {
+    currentIndex = (idx + SCREENS.length) % SCREENS.length;
+    const item = SCREENS[currentIndex];
+    if (screenWrap && !reducedMotion) {
+      screenWrap.classList.remove("flash");
+      void screenWrap.offsetWidth;
+      screenWrap.classList.add("flash");
+    }
+    if (screenImg) {
+      screenImg.src = item.src;
+      screenImg.alt = lang === "zh" ? item.zh : item.en;
+      screenImg.classList.toggle("is-art", item.isArt);
+    }
+    updateCaption();
+  }
 
   function applyLang(nextLang) {
     lang = nextLang;
@@ -59,119 +169,136 @@
     document.querySelectorAll("[data-zh][data-en]").forEach((el) => {
       const text = lang === "zh" ? el.getAttribute("data-zh") : el.getAttribute("data-en");
       if (text !== null) {
-        if (el.tagName === "TITLE") {
-          document.title = text;
-        } else {
-          el.textContent = text;
-        }
+        if (el.tagName === "TITLE") document.title = text;
+        else el.textContent = text;
       }
     });
 
     if (langBtn) {
       langBtn.textContent = lang === "zh" ? "EN" : "中";
-      langBtn.setAttribute("aria-label", lang === "zh" ? "Switch to English" : "切换为中文");
     }
-    updateCaption();
-    updateThemeBtn();
-  }
-
-  function updateThemeBtn() {
-    if (!themeBtn) return;
-    const isDark =
-      document.documentElement.getAttribute("data-theme") === "dark" ||
-      (!document.documentElement.hasAttribute("data-theme") &&
-        window.matchMedia("(prefers-color-scheme: dark)").matches);
-    themeBtn.textContent = isDark
-      ? lang === "zh" ? "日间" : "Light"
-      : lang === "zh" ? "夜间" : "Dark";
-  }
-
-  function updateCaption() {
-    if (!captionEl) return;
-    const item = SCREENS[currentIndex];
-    captionEl.textContent = lang === "zh" ? item.zh : item.en;
-  }
-
-  function showScreen(idx, animate) {
-    const next = (idx + SCREENS.length) % SCREENS.length;
-    if (next === currentIndex && screenImg && screenImg.getAttribute("src") === SCREENS[next].src) {
-      return;
-    }
-    currentIndex = next;
-    const item = SCREENS[currentIndex];
-
-    if (animate && screenWrap) {
-      screenWrap.classList.remove("flash");
-      void screenWrap.offsetWidth;
-      screenWrap.classList.add("flash");
-    }
-
-    if (screenImg) {
-      screenImg.src = item.src;
-      screenImg.alt = lang === "zh" ? item.zh : item.en;
-    }
-    pills.forEach((pill, i) => {
-      pill.setAttribute("aria-pressed", i === currentIndex ? "true" : "false");
-    });
+    updateModeUI();
     updateCaption();
   }
 
-  pills.forEach((pill) => {
-    pill.addEventListener("click", () => {
-      const idx = Number(pill.getAttribute("data-index"));
-      if (!Number.isNaN(idx)) showScreen(idx, true);
-    });
-  });
-
-  document.querySelectorAll(".pagepress").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const dir = Number(btn.getAttribute("data-dir") || "1");
-      showScreen(currentIndex + dir, true);
-    });
-  });
-
-  const heroSection = document.querySelector(".hero");
-  if (heroSection) {
-    heroSection.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowRight") showScreen(currentIndex + 1, true);
-      if (e.key === "ArrowLeft") showScreen(currentIndex - 1, true);
-    });
+  // Controls
+  if (modeBtn) {
+    modeBtn.addEventListener("click", (ev) =>
+      applyMode(visualMode === "color" ? "eink" : "color", modeBtn, ev)
+    );
   }
-
+  if (starBtn) {
+    starBtn.addEventListener("click", (ev) =>
+      applyMode(visualMode === "color" ? "eink" : "color", starBtn, ev)
+    );
+  }
   if (langBtn) {
     langBtn.addEventListener("click", () => applyLang(lang === "zh" ? "en" : "zh"));
   }
+  if (nextScreenBtn) {
+    nextScreenBtn.addEventListener("click", () => showScreen(currentIndex + 1));
+  }
+  document.querySelectorAll(".pagepress").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const dir = Number(btn.getAttribute("data-dir") || "1");
+      showScreen(currentIndex + dir);
+    });
+  });
 
-  if (themeBtn) {
-    themeBtn.addEventListener("click", () => {
-      const cur =
-        document.documentElement.getAttribute("data-theme") ||
-        (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-      const next = cur === "dark" ? "light" : "dark";
-      document.documentElement.setAttribute("data-theme", next);
-      localStorage.setItem("folio-theme", next);
-      updateThemeBtn();
+  // Pause / resume ambient motion
+  if (motionBtn && worldEl) {
+    motionBtn.addEventListener("click", () => {
+      const paused = worldEl.classList.toggle("paused");
+      motionBtn.setAttribute("aria-pressed", paused ? "true" : "false");
+      motionBtn.textContent = paused ? "▶" : "⏸";
     });
   }
 
-  // Install method tabs
+  // Subtle pointer parallax in sky & horizon
+  if (worldEl && !reducedMotion && window.matchMedia("(pointer: fine)").matches) {
+    const items = Array.from(document.querySelectorAll("[data-parallax]"));
+    let raf = 0;
+    let tx = 0;
+    let ty = 0;
+    worldEl.addEventListener("pointermove", (e) => {
+      if (worldEl.classList.contains("paused")) return;
+      const r = worldEl.getBoundingClientRect();
+      tx = (e.clientX - r.left) / r.width - 0.5;
+      ty = (e.clientY - r.top) / r.height - 0.5;
+      if (!raf) {
+        raf = window.requestAnimationFrame(() => {
+          items.forEach((el) => {
+            const d = Number(el.getAttribute("data-parallax") || "8");
+            el.style.transform = `translate3d(${(tx * d).toFixed(1)}px, ${(ty * d).toFixed(1)}px, 0)`;
+          });
+          raf = 0;
+        });
+      }
+    });
+    worldEl.addEventListener("pointerleave", () => {
+      items.forEach((el) => { el.style.transform = "translate3d(0, 0, 0)"; });
+    });
+  }
+
+  // Interactive 3D Kindle Voyage tilt + subtle glass sheen
+  if (voyageDevice && !reducedMotion && window.matchMedia("(pointer: fine)").matches) {
+    voyageDevice.addEventListener("pointermove", (e) => {
+      if (worldEl && worldEl.classList.contains("paused")) return;
+      const r = voyageDevice.getBoundingClientRect();
+      const px = (e.clientX - r.left) / r.width;
+      const py = (e.clientY - r.top) / r.height;
+      const rx = (0.5 - py) * 10; // ±5deg
+      const ry = (px - 0.5) * 12; // ±6deg
+      voyageDevice.classList.add("is-tilting");
+      voyageDevice.style.transform = `rotateX(${rx.toFixed(2)}deg) rotateY(${ry.toFixed(2)}deg)`;
+      voyageDevice.style.setProperty("--mx", `${(px * 100).toFixed(1)}%`);
+      voyageDevice.style.setProperty("--my", `${(py * 100).toFixed(1)}%`);
+    });
+    voyageDevice.addEventListener("pointerleave", () => {
+      voyageDevice.classList.remove("is-tilting");
+      voyageDevice.style.transform = "rotateX(0deg) rotateY(0deg)";
+    });
+  }
+
+  // Slide-over paper sheets (modals)
+  function openSheet(id) {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("open");
+  }
+  function closeAllSheets() {
+    document.querySelectorAll(".sheet-backdrop.open").forEach((el) => el.classList.remove("open"));
+  }
+  document.querySelectorAll("[data-open-sheet]").forEach((btn) => {
+    btn.addEventListener("click", () => openSheet(btn.getAttribute("data-open-sheet")));
+  });
+  document.querySelectorAll("[data-close-sheet]").forEach((btn) => {
+    btn.addEventListener("click", closeAllSheets);
+  });
+  document.querySelectorAll(".sheet-backdrop").forEach((bg) => {
+    bg.addEventListener("click", (e) => {
+      if (e.target === bg) closeAllSheets();
+    });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeAllSheets();
+    if (!document.querySelector(".sheet-backdrop.open")) {
+      if (e.key === "ArrowRight") showScreen(currentIndex + 1);
+      if (e.key === "ArrowLeft") showScreen(currentIndex - 1);
+    }
+  });
+
+  // Tabs inside Install sheet
   const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
   const tabPanels = Array.from(document.querySelectorAll(".tab-panel"));
   tabBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.getAttribute("data-tab");
       tabBtns.forEach((b) => b.setAttribute("aria-selected", b === btn ? "true" : "false"));
-      tabPanels.forEach((p) => {
-        if (p.id === target) {
-          p.hidden = false;
-        } else {
-          p.hidden = true;
-        }
-      });
+      tabPanels.forEach((p) => { p.hidden = p.id !== target; });
     });
   });
 
-  // One-click copy buttons
+  // Copy buttons
   document.querySelectorAll(".copy-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const pre = btn.parentElement && btn.parentElement.querySelector("pre");
@@ -180,12 +307,8 @@
         await navigator.clipboard.writeText(pre.textContent || "");
         const prev = btn.textContent;
         btn.textContent = lang === "zh" ? "已复制" : "Copied";
-        setTimeout(() => {
-          btn.textContent = prev || (lang === "zh" ? "复制" : "Copy");
-        }, 1400);
-      } catch (_) {
-        btn.textContent = lang === "zh" ? "请手动复制" : "Select & copy";
-      }
+        setTimeout(() => { btn.textContent = prev || (lang === "zh" ? "复制" : "Copy"); }, 1300);
+      } catch (_) {}
     });
   });
 
