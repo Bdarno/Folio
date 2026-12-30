@@ -1,0 +1,531 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Folio · 素笺 无线伴侣</title>
+<style>
+  :root { --paper:#faf9f5; --ink:#232621; --muted:#666962; --line:#d5d5cc; --wash:#efeee7; --field:#fff; --danger:#95392c; --serif:Georgia,"Songti SC","Noto Serif CJK SC",serif }
+  @media(prefers-color-scheme:dark) {
+    :root { --paper:#1a1b1a; --ink:#f4f3ea; --muted:#b4b5ae; --line:#484943; --wash:#242623; --field:#212320; --danger:#ffa699 }
+  }
+  * { box-sizing:border-box }
+  [hidden] { display:none!important }
+  body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Noto Sans CJK SC",sans-serif }
+  main { max-width:660px; margin:auto; padding:clamp(20px,5vw,44px) 20px 56px }
+  header, .row, .setting { display:flex; align-items:center; justify-content:space-between; gap:12px }
+  h1, h2, p { margin:0 }
+  h1, h2, blockquote { font-family:var(--serif) }
+  h1 { font-size:27px; letter-spacing:.01em; line-height:1.25 }
+  h2 { font-size:21px; line-height:1.5; overflow-wrap:anywhere }
+  header { padding-bottom:20px }
+  .meta, .hint, .empty, .err, output, small, .status { font-size:13px; color:var(--muted) }
+  .meta, output { flex:none; font-variant-numeric:tabular-nums }
+  .err, .danger { color:var(--danger) }
+  .err, .status { overflow-wrap:anywhere }
+  #notice:not(:empty) { margin-top:16px; background:var(--wash); padding:12px }
+  nav { display:grid; grid-template-columns:repeat(4,1fr); border-top:2px solid var(--ink); border-bottom:1px solid var(--line) }
+  nav button { padding:14px 0; position:relative; color:var(--muted); font-size:16px }
+  nav button[aria-pressed=true] { color:var(--ink); font-weight:650 }
+  nav button[aria-pressed=true]::after { content:""; position:absolute; height:3px; left:22%; right:22%; bottom:-1px; background:currentColor }
+  section { margin-top:28px }
+  section + section { margin-top:32px }
+  .row + .item, .item + .item { border-top:1px solid var(--line) }
+  .item { padding:14px 0; font-size:15px }
+  .item .row { min-height:38px }
+  .name { overflow-wrap:anywhere; min-width:0 }
+  .empty { margin-top:16px; padding:18px 0; text-align:center; border-block:1px solid var(--line) }
+  button, input, textarea, select, a { font:inherit; color:inherit; accent-color:var(--ink) }
+  button, .btn, a { cursor:pointer; touch-action:manipulation; -webkit-tap-highlight-color:transparent }
+  button, a { background:none; border:none; padding:0; min-height:44px; font-size:14px }
+  button:disabled { opacity:.5; cursor:default }
+  button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid currentColor; outline-offset:4px }
+  button:active, a:active { opacity:.7 }
+  a { display:inline-flex; align-items:center; text-underline-offset:4px }
+  .btn { display:inline-flex; justify-content:center; align-items:center; min-height:46px; padding:10px 20px; white-space:nowrap; border-radius:5px; background:var(--ink); color:var(--paper); font-size:15px; font-weight:550 }
+  .link { text-decoration:underline; text-underline-offset:4px }
+  .drop { padding:24px 16px; text-align:center; background:var(--wash); border:1px dashed var(--muted); border-radius:6px }
+  .drop.active { border:2px solid var(--ink) }
+  .drop .btn { margin:16px 0 12px }
+  .hint { margin-top:8px; line-height:1.7 }
+  .bar { background:var(--line); height:3px; margin-top:6px }
+  .bar > span { display:block; height:100%; background:var(--ink); width:0 }
+  input[type=search], input[type=text], textarea, select { display:block; width:100%; min-width:0; min-height:46px; padding:9px 12px; border:1px solid var(--line); background:var(--field); border-radius:5px }
+  textarea { resize:vertical }
+  #searchForm { margin-top:18px; gap:8px }
+  #searchForm input { flex:1 }
+  .result { display:block; padding:16px 0; text-align:left; width:100%; font-size:16px; overflow-wrap:anywhere; border-bottom:1px solid var(--line) }
+  .result span { display:block; font:17px/1.8 var(--serif); margin-top:8px }
+  .result strong { font-size:14px }
+  .result small { margin-left:auto; white-space:nowrap }
+  article { padding:22px 0; border-bottom:1px solid var(--line); overflow-wrap:anywhere }
+  blockquote { margin:12px 0 18px; padding-left:14px; border-left:2px solid var(--ink); font-size:18px; line-height:1.9; white-space:pre-wrap; max-height:38vh; overflow:auto }
+  article .row { margin-top:8px; flex-wrap:wrap }
+  article .status { flex:1; text-align:right }
+  .setting { min-height:56px }
+  .setting select { width:55%; max-width:260px }
+  .setting input[type=checkbox] { height:23px; width:23px; margin:0 }
+  .range, .stack { margin:14px 0; display:block }
+  .pills { display:flex; flex-wrap:wrap; gap:8px; margin:12px 0 8px }
+  .pill { min-height:36px; padding:4px 12px; border:1px solid var(--line); border-radius:999px; font-size:13px; color:var(--muted) }
+  .pill[aria-pressed=true] { border-color:var(--ink); background:var(--ink); color:var(--paper) }
+  .actions { display:flex; align-items:center; gap:12px; flex:none }
+  .actions a, .actions button { min-height:36px; font-size:13px; white-space:nowrap }
+  input[type=range] { width:100%; min-height:36px; display:block; margin:0 }
+  .stack :is(input,select,textarea) { margin-top:5px }
+  fieldset { margin:0; padding:14px 0 20px; border:0; min-width:0 }
+  fieldset + fieldset { border-top:1px solid var(--line) }
+  fieldset h2 { margin:6px 0 10px }
+  details { margin-top:28px; border-top:1px solid var(--line); padding-top:18px }
+  summary { font:600 20px/2.2 var(--serif); cursor:pointer }
+  @media(max-width:360px) { main { padding-inline:14px } .row { gap:8px } .btn { padding-inline:14px } }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Folio · 素笺</h1><span class="meta" id="connection">正在连接…</span></header>
+  <nav aria-label="无线伴侣">
+    <button aria-controls="shelf" aria-pressed="true">文件</button>
+    <button aria-controls="search" aria-pressed="false">搜索</button>
+    <button aria-controls="notes" aria-pressed="false">书摘</button>
+    <button aria-controls="settings" aria-pressed="false">设置</button>
+  </nav>
+  <div id="notice" role="alert" class="err"></div>
+  <div id="shelf">
+    <section class="drop" id="drop">
+      <h2>上传到 Kindle</h2>
+      <p class="hint">选择或拖入书籍、字体和壁纸，每个文件最多 128 MB</p>
+      <button type="button" id="choose" class="btn">选择文件</button>
+      <input type="file" id="picker" multiple hidden accept=".epub,.pdf,.cbz,.fb2,.zip,.mobi,.azw3,.azw,.txt,.md,.ttf,.otf,.ttc,.png,.jpg,.jpeg,.ifo,.idx,.dict,.dz,.gz">
+      <p class="meta">EPUB · PDF · CBZ · MOBI · AZW3 · FB2 · TXT · MD<br>TTF · OTF · TTC · PNG · JPG · StarDict 词典</p>
+      <label class="setting" id="sleepwallRow" hidden style="margin-top:12px;text-align:left"><span>壁纸存入共享 sleepwall（与 VoyagerOS 共用）</span><input type="checkbox" id="toSleepwall"></label>
+    </section>
+    <section id="queuePanel" hidden><h2>传输进度</h2><div id="queue" aria-live="polite"></div></section>
+    <section>
+      <div class="row"><h2>设备文件管理</h2><button class="link" id="reload">刷新</button></div>
+      <div class="pills" id="areaTabs" role="group" aria-label="文件分类"></div>
+      <p class="meta" id="areaSummary"></p>
+      <div id="books"><p class="empty">正在读取文件…</p></div>
+    </section>
+  </div>
+  <div id="search" hidden>
+    <section>
+      <p class="meta">当前书籍</p>
+      <h2 id="bookTitle"></h2>
+      <form class="row" id="searchForm" role="search">
+        <input type="search" id="query" maxlength="64" placeholder="输入书中的词句或词典词条" aria-label="全文搜索" required>
+        <button class="btn" type="submit">搜书</button>
+        <button class="pill" type="button" id="dictBtn">查词</button>
+      </form>
+      <p class="hint" role="status" id="searchStatus"></p>
+      <div id="results"></div>
+    </section>
+  </div>
+  <div id="notes" hidden>
+    <section>
+      <div class="row"><h2>我的书摘</h2><a href="/api/highlights.md" download>导出 Markdown</a></div>
+      <div id="highlights"></div>
+    </section>
+  </div>
+  <div id="settings" hidden>
+    <section>
+      <form id="device">
+        <h2>阅读排版</h2>
+        <fieldset>
+          <label class="setting">排版预设<select id="preset">
+            <option value="classic">纸书经典</option><option value="crisp">清爽通读</option><option value="large">大字护眼</option>
+          </select></label>
+          <label class="range"><span class="row">字号<output id="sizeLabel"></output></span>
+            <input type="range" id="font_size_delta" min="-6" max="12" step="1">
+          </label>
+          <label class="range"><span class="row">行距<output id="spacingLabel"></output></span>
+            <input type="range" id="line_spacing_delta" min="-5" max="8" step="1">
+          </label>
+          <label class="setting">页边距<select id="page_margin">
+            <option value="narrow">窄</option><option value="standard">标准</option><option value="wide">宽</option>
+          </select></label>
+          <label class="setting">自动全刷<select id="full_refresh_every">
+            <option value="6">每 6 页</option><option value="10">每 10 页</option><option value="15">每 15 页</option><option value="0">关闭</option>
+          </select></label>
+          <label class="setting">局刷波形<select id="partial_waveform">
+            <option value="reagl">REAGL（清晰）</option><option value="gl16">GL16（稳妥）</option><option value="du">DU（极速）</option>
+          </select></label>
+          <label class="setting">翻页动画<select id="page_turn_anim">
+            <option value="curl">折角微翻（省电推荐）</option><option value="slide">纸页拂过</option><option value="off">关闭</option>
+          </select></label>
+          <label class="setting">点击翻页区域<select id="tap_zone_mode">
+            <option value="standard">标准左右</option><option value="onehand">单手右持</option><option value="vertical">上下翻页</option>
+          </select></label>
+          <label class="setting">页脚信息<select id="footer_mode">
+            <option value="progress">章页进度</option><option value="bookprogress">全书进度</option><option value="timeremaining">剩余时间</option><option value="batterystatus">电量页码</option><option value="minibar">全览状态栏</option>
+          </select></label>
+          <label class="setting">左边缘滑动调光<input type="checkbox" id="edge_brightness"></label>
+          <label class="setting">扫描版 / 漫画自动裁白边<input type="checkbox" id="auto_crop_margins"></label>
+          <label class="setting">翻页点震反馈<input type="checkbox" id="haptic_enabled"></label>
+          <label class="setting">横屏阅读<input type="checkbox" id="landscape"></label>
+          <p class="meta">开启后按 1448×1072 横向排版，适合宽表格、代码和漫画。</p>
+          <label class="setting">左手模式<input type="checkbox" id="left_handed"></label>
+          <p class="meta">开启后，左侧压感键和左侧点按区域翻到下一页。</p>
+        </fieldset>
+        <fieldset>
+          <h2>触控校准</h2>
+          <p class="meta">仅在触控方向异常时调整。若点按位置不对，可在此恢复。</p>
+          <label class="setting">交换横纵轴<input id="swap_xy" type="checkbox"></label>
+          <label class="setting">左右翻转<input id="flip_x" type="checkbox"></label>
+          <label class="setting">上下翻转<input id="flip_y" type="checkbox"></label>
+        </fieldset>
+        <div class="row"><button id="saveDevice" class="btn" disabled>应用设置</button><span id="deviceStatus" class="status" role="status"></span></div>
+      </form>
+      <details>
+        <summary>休眠显示</summary>
+        <form id="standby">
+          <label class="stack">休眠模式<select id="standbyMode">
+            <option value="dashboard">日历看板</option><option value="cover">当前书籍封面</option><option value="wallpaper">自定义壁纸</option>
+          </select></label>
+          <label class="stack">自定义壁纸<select id="standbyWallpaper"></select></label>
+          <label class="stack">看板每日一句<textarea id="standbyQuote" rows="3"></textarea></label>
+          <label class="stack">出处<input id="standbySource" type="text"></label>
+          <div class="row"><button class="btn">保存休眠设置</button><span class="status" id="standbyStatus" role="status"></span></div>
+        </form>
+      </details>
+    </section>
+  </div>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const picker = $('picker'), drop = $('drop'), queuePanel = $('queuePanel'), queue = $('queue');
+const presets = {classic:[44,1.65],crisp:[42,1.55],large:[56,1.72]};
+let live = false, standbyLoaded = false, revision = 0, activeArea = 'books';
+function el(tag, cls, text) {
+  const node = document.createElement(tag);
+  if (cls) node.className = cls;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+function fmt(n) {
+  if (n < 1024) return n + ' B';
+  return n < 1048576 ? (n/1024).toFixed(1)+' KB' : (n/1048576).toFixed(1)+' MB';
+}
+async function api(path, data) {
+  const opts = data === undefined ? {cache:'no-store'} :
+    { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data) };
+  let response;
+  try { response = await fetch('/api/'+path, opts); }
+  catch { throw new Error('连接已断开，请在 Kindle 上重新打开无线伴侣。'); }
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error || '操作失败，请重试。');
+  return result;
+}
+function warn(e) { $('notice').textContent = e.message; }
+const tabs = [...document.querySelectorAll('nav button')];
+tabs.forEach(tab => tab.onclick = () => {
+  $('notice').textContent = '';
+  tabs.forEach(item => {
+    item.setAttribute('aria-pressed', String(item === tab));
+    $(item.getAttribute('aria-controls')).hidden = item !== tab;
+  });
+  if (!$('notes').hidden) loadHighlights().catch(warn);
+});
+async function loadFiles(area) {
+  activeArea = area || activeArea;
+  const data = await api('files?area='+encodeURIComponent(activeArea));
+  const tabsEl = $('areaTabs');
+  tabsEl.replaceChildren();
+  let hasSleepwall = false;
+  let currentMeta = null;
+  for (const a of data.areas) {
+    if (!a.available) continue;
+    if (a.key === 'sleepwall') hasSleepwall = true;
+    if (a.key === data.area) currentMeta = a;
+    const btn = el('button','pill',a.label+' '+a.count);
+    btn.type = 'button';
+    btn.setAttribute('aria-pressed', String(a.key === data.area));
+    btn.onclick = () => { $('notice').textContent = ''; loadFiles(a.key).catch(warn); };
+    tabsEl.append(btn);
+  }
+  $('sleepwallRow').hidden = !hasSleepwall;
+  const label = currentMeta ? currentMeta.label : data.area;
+  const ro = data.writable ? '' : ' · 只读';
+  $('areaSummary').textContent = label+ro+' · '+data.entries.length+' 项 · '+fmt(data.total_bytes);
+
+  const list = $('books');
+  list.replaceChildren();
+  if (!data.entries.length) {
+    list.append(el('p','empty','此目录暂无文件。'));
+    return;
+  }
+  for (const entry of data.entries) {
+    const row = el('div','row item'), info = el('div','name');
+    info.append(el('div','',entry.name), el('small','',fmt(entry.bytes)));
+    const acts = el('div','actions');
+    const dl = el('a','link','下载');
+    dl.href = '/api/files/download?area='+encodeURIComponent(data.area)+'&name='+encodeURIComponent(entry.name);
+    dl.setAttribute('download', entry.name);
+    acts.append(dl);
+    if (entry.writable) {
+      const rename = el('button','link','重命名');
+      rename.type = 'button';
+      rename.onclick = async () => {
+        const next = prompt('输入新文件名（保留原后缀）：', entry.name);
+        if (!next || next.trim() === entry.name) return;
+        try {
+          await api('files/rename',{area:data.area,old_name:entry.name,new_name:next.trim()});
+          await refreshBooks();
+        } catch(e) { warn(e); }
+      };
+      const remove = el('button','danger','删除');
+      remove.type = 'button';
+      remove.onclick = async () => {
+        const extra = data.area === 'books' ? '及其进度（书摘会保留）' : '';
+        if (!confirm('从 Kindle 永久删除「'+entry.name+'」'+extra+'？')) return;
+        try {
+          await api('files/delete',{area:data.area,name:entry.name});
+          await refreshBooks();
+        } catch(e) { warn(e); }
+      };
+      acts.append(rename, remove);
+    }
+    row.append(info, acts);
+    list.append(row);
+  }
+}
+
+async function refreshBooks() {
+  try {
+    await loadFiles(activeArea);
+    const data = await api('books');
+    const wp = $('standbyWallpaper');
+    const selection = standbyLoaded ? wp.value : data.active_wallpaper;
+    wp.replaceChildren(new Option('使用第一张壁纸',''));
+    data.wallpapers.forEach(w => wp.add(new Option(w,w)));
+    wp.value = selection || '';
+    if (!standbyLoaded) {
+      $('standbyMode').value = data.standby_mode;
+      $('standbyQuote').value = data.standby_quote;
+      $('standbySource').value = data.standby_source;
+      standbyLoaded = true;
+    }
+  } catch(e) { warn(e); }
+}
+$('reload').onclick = refreshBooks;
+$('choose').onclick = () => picker.click();
+function uploadFile(file) {
+  queuePanel.hidden = false;
+  const item = el('div', 'item');
+  const row = el('div', 'row');
+  row.appendChild(el('span', 'name', file.name));
+  const status = el('span', 'meta', '0%');
+  row.appendChild(status);
+  item.appendChild(row);
+  const bar = el('div', 'bar');
+  const fill = document.createElement('span');
+  bar.appendChild(fill);
+  item.appendChild(bar);
+  queue.prepend(item);
+
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    const isImage = /\.(png|jpe?g)$/i.test(file.name);
+    const areaQuery = (isImage && !$('sleepwallRow').hidden && $('toSleepwall').checked) ? '&area=sleepwall' : '';
+    xhr.open('POST', '/upload?name=' + encodeURIComponent(file.name) + areaQuery, true);
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        fill.style.width = pct + '%';
+        status.textContent = pct + '%';
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          const d = JSON.parse(xhr.responseText);
+          fill.style.width = '100%';
+          status.textContent = '已完成 · ' + (d.badge || '') + ' ' + fmt(file.size);
+        } catch (_) {
+          status.textContent = '已完成';
+        }
+
+      } else {
+        let msg = '上传失败 (' + xhr.status + ')';
+        try { msg = JSON.parse(xhr.responseText).error || msg; } catch (_) {}
+        status.textContent = '失败';
+        item.appendChild(el('div', 'err', msg));
+      }
+      resolve();
+    };
+    xhr.onerror = () => {
+      status.textContent = '网络错误';
+      resolve();
+    };
+    xhr.send(file);
+  });
+}
+
+async function handleFiles(files) {
+  for (const f of Array.from(files)) {
+    await uploadFile(f);
+  }
+  await refreshBooks();
+}
+
+picker.addEventListener('change', () => {
+  if (picker.files.length) handleFiles(picker.files);
+  picker.value = '';
+});
+['dragenter', 'dragover'].forEach((ev) => {
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add('active'); });
+});
+['dragleave', 'drop'].forEach((ev) => {
+  drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove('active'); });
+});
+drop.addEventListener('drop', (e) => {
+  if (e.dataTransfer && e.dataTransfer.files.length) handleFiles(e.dataTransfer.files);
+});
+
+$('dictBtn').onclick = async () => {
+  const q = $('query').value.trim(), status = $('searchStatus'), results = $('results');
+  results.replaceChildren();
+  if (!q) { status.textContent = '请输入要查询的词条'; return; }
+  status.textContent = '正在查询离线词典…';
+  try {
+    const data = await api('dict?q='+encodeURIComponent(q));
+    if (!data.dict_count) {
+      status.textContent = '尚未安装 StarDict 词典，请在「文件」页上传 .ifo / .idx(.gz) / .dict(.dz)。';
+      return;
+    }
+    status.textContent = data.hits.length ? '找到 '+data.hits.length+' 条离线释义' : '词典中未找到「'+q+'」';
+    for (const h of data.hits) {
+      const box = el('div','result');
+      box.append(el('strong','',h.word+' · '+h.dict_name), el('span','',h.definition));
+      results.append(box);
+    }
+  } catch(e) { status.textContent = e.message; }
+};
+$('searchForm').onsubmit = async event => {
+  event.preventDefault();
+  const query = $('query').value.trim(), status = $('searchStatus'), results = $('results');
+  const submit = $('searchForm').querySelector('button');
+  results.replaceChildren();
+  if (!query) { status.textContent = '请输入关键词'; return; }
+  submit.disabled = true;
+  status.textContent = '正在搜索全文…';
+  try {
+    const data = await api('search?q='+encodeURIComponent(query));
+    status.textContent = data.hits.length ? '找到 '+data.hits.length+' 条相关段落'+
+      (data.hits.length === 30 ? '，仅显示前 30 条' : '')+
+      (data.live ? '。点击结果后 Kindle 将进入阅读并断开连接。' : '。独立服务仅预览结果。') : '没有找到匹配段落，试试更短的关键词。';
+    for (const hit of data.hits) {
+      const result = el(data.live ? 'button' : 'div','result');
+      const head = el('div','row');
+      head.append(el('strong','',hit.chapter_title));
+      if (data.live) {
+        head.append(el('small','','跳转阅读 ›'));
+        result.onclick = async () => {
+          try {
+            await api('jump',{chapter_index:hit.chapter_index,block_index:hit.block_index});
+            $('connection').textContent = '本次连接已结束';
+            status.textContent = '已发送跳转指令。如需继续，请重新打开无线伴侣。';
+            results.replaceChildren();
+          } catch(e) { status.textContent = e.message; }
+        };
+      }
+      result.append(head, el('span','',hit.snippet));
+      results.append(result);
+    }
+  } catch(e) { status.textContent = e.message; }
+  finally { submit.disabled = false; }
+};
+async function loadHighlights() {
+  const data = await api('highlights'), list = $('highlights');
+  revision = data.revision;
+  list.replaceChildren();
+  if (!data.highlights.length) list.append(el('p','empty','在阅读菜单中选择「选段摘录」，保存后即可在这里批注。'));
+  data.highlights.forEach((item,index) => {
+    const article = el('article'), note = el('textarea'), controls = el('div','row');
+    article.append(el('p','meta',item.book_title+' · '+item.chapter_title), el('blockquote','',item.excerpt));
+    note.placeholder = '添加批注，最多 500 字';
+    note.setAttribute('aria-label','批注');
+    note.value = item.note || '';
+    note.maxLength = 500;
+    note.rows = 2;
+    const save = el('button','btn','保存批注'), remove = el('button','danger','删除书摘'), status = el('span','status');
+    status.setAttribute('role','status');
+    const edit = async deleting => {
+      if (deleting && !confirm('永久删除这条书摘及其批注？')) return;
+      save.disabled = remove.disabled = true;
+      status.textContent = '保存中…';
+      try {
+        const result = await api('highlights/'+(deleting?'delete':'note'),{index,revision,note:deleting?undefined:note.value});
+        revision = result.revision;
+        if (deleting) await loadHighlights();
+        else status.textContent = '已保存';
+      } catch(e) { status.textContent = e.message; }
+      finally { save.disabled = remove.disabled = false; }
+    };
+    save.onclick = () => edit(false);
+    remove.onclick = () => edit(true);
+    note.oninput = () => { status.textContent = ''; };
+    controls.append(remove,status,save);
+    article.append(note,controls);
+    list.prepend(article);
+  });
+}
+function preview() {
+  const [size,ratio] = presets[$('preset').value] || presets.classic;
+  $('sizeLabel').textContent = (size + Number($('font_size_delta').value))+' px';
+  $('spacingLabel').textContent = (ratio + Number($('line_spacing_delta').value)*0.05).toFixed(2)+' 倍';
+}
+const axes = ['swap_xy','flip_x','flip_y'];
+async function loadConfig() {
+  const data = await api('config');
+  live = data.live;
+  $('connection').textContent = live ? '无线伴侣 · 已连接' : '无线伴侣 · 独立服务';
+  $('bookTitle').textContent = data.book_title;
+  $('searchStatus').textContent = live ? '搜索后可直接跳到 Kindle 上的对应章节。' : '独立服务可搜索当前书籍，打开阅读器后可跳转。';
+  const refresh = $('full_refresh_every');
+  if (![0,6,10,15].includes(data.full_refresh_every)) refresh.add(new Option('每 '+data.full_refresh_every+' 页', data.full_refresh_every));
+  for (const key of ['preset','page_margin','font_size_delta','line_spacing_delta','full_refresh_every','partial_waveform','page_turn_anim','tap_zone_mode','footer_mode']) $(key).value = data[key];
+  $('edge_brightness').checked = data.edge_brightness !== false;
+  $('auto_crop_margins').checked = data.auto_crop_margins !== false;
+  $('haptic_enabled').checked = data.haptic_enabled !== false;
+  $('landscape').checked = Boolean(data.landscape);
+  $('left_handed').checked = data.left_handed;
+  axes.forEach(key => { $(key).checked = data.touch_calibration[key]; });
+  preview();
+  $('saveDevice').disabled = false;
+}
+$('device').oninput = () => { preview(); $('deviceStatus').textContent = ''; };
+function onSave(form, path, collect) {
+  $(form).onsubmit = async event => {
+    event.preventDefault();
+    const status = $(form+'Status'), save = $(form).querySelector('button');
+    status.textContent = '保存中…';
+    save.disabled = true;
+    try {
+      await api(path, collect());
+      status.textContent = live ? '已同步到 Kindle' : '已保存，下次打开时生效';
+    } catch(e) { status.textContent = e.message; }
+    finally { save.disabled = false; }
+  };
+}
+onSave('device','config',() => ({
+  preset:$('preset').value, page_margin:$('page_margin').value,
+  font_size_delta:Number($('font_size_delta').value), line_spacing_delta:Number($('line_spacing_delta').value),
+  full_refresh_every:Number($('full_refresh_every').value), partial_waveform:$('partial_waveform').value,
+  page_turn_anim:$('page_turn_anim').value,
+  tap_zone_mode:$('tap_zone_mode').value, footer_mode:$('footer_mode').value,
+  edge_brightness:$('edge_brightness').checked, auto_crop_margins:$('auto_crop_margins').checked,
+  haptic_enabled:$('haptic_enabled').checked, landscape:$('landscape').checked, left_handed:$('left_handed').checked,
+  touch_calibration:Object.fromEntries(axes.map(key => [key,$(key).checked]))
+}));
+onSave('standby','standby',() => ({
+  mode:$('standbyMode').value, wallpaper:$('standbyWallpaper').value,
+  quote:$('standbyQuote').value, source:$('standbySource').value
+}));
+loadConfig().catch(e => { $('connection').textContent = '未连接'; warn(e); });
+refreshBooks();
+</script>
+</body>
+</html>

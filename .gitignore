@@ -1,0 +1,14 @@
+/target
+/dist
+/test
+.DS_Store
+._*
+**/*.rs.bk
+*.pgm
+folio/logs/
+folio/books/
+folio/fonts/
+folio/dicts/
+folio/state.json
+folio/library_cache.json
+folio/standby.json

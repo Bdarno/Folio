@@ -1,0 +1,30 @@
+{
+  "items": [
+    {
+      "name": "Folio · 素笺",
+      "priority": 1,
+      "items": [
+        {
+          "name": "启动 Folio · 素笺",
+          "action": "sh bin/folio_kual.sh start"
+        },
+        {
+          "name": "无线伴侣（传书与搜索）",
+          "action": "sh bin/folio_kual.sh transfer"
+        },
+        {
+          "name": "硬件自检诊断",
+          "action": "sh bin/folio_kual.sh probe"
+        },
+        {
+          "name": "切换到安卓系统（微信读书 / VoyagerOS）",
+          "action": "sh bin/folio_kual.sh voyageros"
+        },
+        {
+          "name": "恢复 Kindle 原生界面",
+          "action": "sh bin/folio_kual.sh restore"
+        }
+      ]
+    }
+  ]
+}

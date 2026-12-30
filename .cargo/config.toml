@@ -1,0 +1,5 @@
+[target.armv7-unknown-linux-musleabihf]
+# Keep musl linked statically for single-binary Kindle deployment.
+# Do NOT force `-C linker-flavor=ld.lld` here: cargo-zigbuild invokes `zig cc`
+# as a gcc-style linker wrapper.
+rustflags = ["-C", "target-feature=+crt-static"]
