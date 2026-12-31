@@ -66,11 +66,12 @@ pub fn run_window_loop(app: &mut App) -> io::Result<()> {
                 let dx = ex as i32 - sx as i32;
                 let dy = ey as i32 - sy as i32;
                 let ev = if dx.abs() >= 90 && dx.abs() * 10 > dy.abs() * 14 {
-                    InputEvent::Swipe(if dx < 0 {
-                        SwipeDir::Left
-                    } else {
-                        SwipeDir::Right
-                    })
+                    InputEvent::Drag {
+                        start_x: sx,
+                        start_y: sy,
+                        end_x: ex,
+                        end_y: ey,
+                    }
                 } else if dy.abs() >= 90 && dy.abs() * 10 > dx.abs() * 14 {
                     if sx < crate::canvas::SCREEN_WIDTH / 8 {
                         InputEvent::EdgeSwipe {
@@ -97,9 +98,15 @@ pub fn run_window_loop(app: &mut App) -> io::Result<()> {
             None
         };
 
-        let refresh = pointer_mode
-            .or(transfer_refresh)
-            .or_else(|| poll_command(&window, &app.view).and_then(|c| app.handle_command(c)));
+        let refresh = pointer_mode.or(transfer_refresh).or_else(|| {
+            if window.is_key_pressed(Key::P, KeyRepeat::No)
+                || (matches!(app.view, View::Standby { .. })
+                    && window.is_key_pressed(Key::Escape, KeyRepeat::No))
+            {
+                return app.handle_input(InputEvent::PowerToggle);
+            }
+            poll_command(&window, &app.view).and_then(|c| app.handle_command(c))
+        });
         if let Some(mode) = refresh {
             let next_canvas = app.render();
             if let Some((style, dir)) = app.take_page_turn_anim() {

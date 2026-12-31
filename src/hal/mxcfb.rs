@@ -229,6 +229,7 @@ pub struct TouchRecognizer {
     swap_xy: bool,
     flip_x: bool,
     flip_y: bool,
+    emit_drag: bool,
 }
 
 impl Default for TouchRecognizer {
@@ -273,7 +274,13 @@ impl TouchRecognizer {
             swap_xy: false,
             flip_x: false,
             flip_y: false,
+            emit_drag: false,
         }
+    }
+
+    pub fn with_drag_events(mut self, enabled: bool) -> Self {
+        self.emit_drag = enabled;
+        self
     }
 
     pub fn with_calibration(mut self, swap_xy: bool, flip_x: bool, flip_y: bool) -> Self {
@@ -282,12 +289,16 @@ impl TouchRecognizer {
     }
 
     pub fn set_calibration(&mut self, swap_xy: bool, flip_x: bool, flip_y: bool) {
-        self.active = false;
-        self.pending_down = false;
-        self.pending_up = false;
+        self.reset();
         self.swap_xy = swap_xy;
         self.flip_x = flip_x;
         self.flip_y = flip_y;
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.pending_down = false;
+        self.pending_up = false;
     }
 
     fn mapped_xy(&self) -> (usize, usize) {
@@ -365,6 +376,14 @@ impl TouchRecognizer {
                     let dx = cur_x as i32 - self.start_x as i32;
                     let dy = cur_y as i32 - self.start_y as i32;
                     if dx.abs() >= self.swipe_threshold && dx.abs() * 10 > dy.abs() * 14 {
+                        if self.emit_drag {
+                            return Some(InputEvent::Drag {
+                                start_x: self.start_x,
+                                start_y: self.start_y,
+                                end_x: cur_x,
+                                end_y: cur_y,
+                            });
+                        }
                         return Some(InputEvent::Swipe(if dx < 0 {
                             SwipeDir::Left
                         } else {
@@ -582,6 +601,15 @@ impl GestureRecognizer {
             });
         }
         None
+    }
+
+    pub fn has_pending_gesture(&self) -> bool {
+        self.pressed.is_some() || self.pending_tap.is_some()
+    }
+
+    pub fn reset(&mut self) {
+        self.pressed = None;
+        self.pending_tap = None;
     }
 }
 
@@ -1006,6 +1034,27 @@ mod tests {
         assert_eq!(
             tr.push(raw_ev(EV_SYN, SYN_REPORT, 0)),
             Some(InputEvent::Tap { x: 200, y: 300 })
+        );
+    }
+
+    #[test]
+    fn touch_recognizer_emits_drag_with_coordinates_when_enabled() {
+        let mut tr = TouchRecognizer::default().with_drag_events(true);
+        assert_eq!(tr.push(raw_ev(EV_ABS, ABS_MT_TRACKING_ID, 1)), None);
+        assert_eq!(tr.push(raw_ev(EV_ABS, ABS_MT_POSITION_X, 240)), None);
+        assert_eq!(tr.push(raw_ev(EV_ABS, ABS_MT_POSITION_Y, 1110)), None);
+        assert_eq!(tr.push(raw_ev(EV_SYN, SYN_REPORT, 0)), None);
+        assert_eq!(tr.push(raw_ev(EV_ABS, ABS_MT_POSITION_X, 540)), None);
+        assert_eq!(tr.push(raw_ev(EV_ABS, ABS_MT_POSITION_Y, 1114)), None);
+        assert_eq!(tr.push(raw_ev(EV_ABS, ABS_MT_TRACKING_ID, -1)), None);
+        assert_eq!(
+            tr.push(raw_ev(EV_SYN, SYN_REPORT, 0)),
+            Some(InputEvent::Drag {
+                start_x: 240,
+                start_y: 1110,
+                end_x: 540,
+                end_y: 1114,
+            })
         );
     }
 }

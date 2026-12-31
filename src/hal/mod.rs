@@ -51,6 +51,12 @@ pub enum InputEvent {
         y: usize,
     },
     Swipe(SwipeDir),
+    Drag {
+        start_x: usize,
+        start_y: usize,
+        end_x: usize,
+        end_y: usize,
+    },
     EdgeSwipe {
         left_edge: bool,
         up: bool,
@@ -58,6 +64,8 @@ pub enum InputEvent {
     PowerToggle,
     LidClosed,
     LidOpened,
+    SystemSuspend,
+    SystemResume,
     Quit,
 }
 
@@ -66,6 +74,8 @@ pub struct DeviceStatus {
     pub battery_pct: Option<u8>,
     pub charging: bool,
     pub frontlight_pct: Option<u8>,
+    pub auto_frontlight: Option<bool>,
+    pub wifi_enabled: Option<bool>,
 }
 
 pub trait Display {
@@ -79,7 +89,20 @@ pub trait Haptic {
 #[allow(dead_code)]
 pub trait HardwareControls {
     fn status(&self) -> DeviceStatus;
+    fn sync_status(&mut self) -> DeviceStatus {
+        self.status()
+    }
     fn set_frontlight(&mut self, pct: u8) -> io::Result<()>;
+    fn set_auto_frontlight(&mut self, _enabled: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn request_system_suspend(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_prevent_screensaver(&mut self, _prevent: bool) -> io::Result<()> {
+        Ok(())
+    }
+    fn reset_idle_timer(&mut self) {}
 }
 
 pub mod mxcfb;

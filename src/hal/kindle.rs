@@ -62,6 +62,80 @@ pub fn frontlight_raw_to_pct(raw: u8) -> u8 {
     ((raw.min(VOYAGE_FRONTLIGHT_MAX) as f32 * 100.0) / VOYAGE_FRONTLIGHT_MAX as f32).round() as u8
 }
 
+/// Scale a `0..=100` frontlight percentage to a raw sysfs brightness value (`0..=max_brightness`).
+#[allow(dead_code)]
+pub fn scale_frontlight_sysfs(pct: u8, max_brightness: u32) -> u32 {
+    if max_brightness == 0 {
+        return 0;
+    }
+    ((pct.min(100) as f64 * max_brightness as f64) / 100.0).round() as u32
+}
+
+/// Parse a line emitted by `lipc-wait-event -m com.lab126.powerd goingToScreenSaver,outOfScreenSaver`.
+#[allow(dead_code)]
+pub fn parse_powerd_event_line(line: &str) -> Option<crate::hal::InputEvent> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.contains("goingToScreenSaver") {
+        Some(crate::hal::InputEvent::SystemSuspend)
+    } else if trimmed.contains("outOfScreenSaver") {
+        Some(crate::hal::InputEvent::SystemResume)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lipc_get_prop(target: &str, prop: &str) -> Option<String> {
+    let output = std::process::Command::new("lipc-get-prop")
+        .args([target, prop])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lipc_set_int_prop(target: &str, prop: &str, value: i32) -> io::Result<()> {
+    let status = std::process::Command::new("lipc-set-prop")
+        .args(["-i", target, prop, &value.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "lipc-set-prop {target} {prop} {value} failed: {status}"
+        )))
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+fn lipc_get_prop(_target: &str, _prop: &str) -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+#[allow(dead_code)]
+fn lipc_set_int_prop(_target: &str, _prop: &str, _value: i32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "LIPC is only available on Kindle Linux",
+    ))
+}
+
 /// Tracks partial page turns and promotes every N-th turn to a ghost-clearing full refresh.
 #[allow(dead_code)]
 pub struct PageTurnPolicy {
@@ -631,6 +705,91 @@ mod linux {
         Ok(ev)
     }
 
+    /// Non-blocking subscriber to `com.lab126.powerd` screensaver/suspend lifecycle events.
+    struct PowerdEventStream {
+        child: std::process::Child,
+        stdout: std::process::ChildStdout,
+        buf: String,
+        closed: bool,
+    }
+
+    impl PowerdEventStream {
+        fn spawn() -> Option<Self> {
+            use std::process::{Command, Stdio};
+            let mut child = Command::new("lipc-wait-event")
+                .args([
+                    "-m",
+                    "com.lab126.powerd",
+                    "goingToScreenSaver,outOfScreenSaver",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .ok()?;
+            let stdout = child.stdout.take()?;
+            let fd = stdout.as_raw_fd();
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+            }
+            println!("[kindle/input] subscribed to powerd goingToScreenSaver/outOfScreenSaver");
+            Some(Self {
+                child,
+                stdout,
+                buf: String::new(),
+                closed: false,
+            })
+        }
+
+        fn as_raw_fd(&self) -> libc::c_int {
+            self.stdout.as_raw_fd()
+        }
+
+        fn next_buffered_event(&mut self) -> Option<crate::hal::InputEvent> {
+            while let Some(pos) = self.buf.find('\n') {
+                let line: String = self.buf.drain(..=pos).collect();
+                if let Some(ev) = parse_powerd_event_line(&line) {
+                    return Some(ev);
+                }
+            }
+            None
+        }
+
+        fn read_event(&mut self) -> Option<crate::hal::InputEvent> {
+            use std::io::Read;
+            let mut tmp = [0u8; 256];
+            loop {
+                match self.stdout.read(&mut tmp) {
+                    Ok(0) => {
+                        self.closed = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if let Ok(chunk) = std::str::from_utf8(&tmp[..n]) {
+                            self.buf.push_str(chunk);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(_) => {
+                        self.closed = true;
+                        break;
+                    }
+                }
+            }
+            self.next_buffered_event()
+        }
+    }
+
+    impl Drop for PowerdEventStream {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
     /// RAII guard that ensures `fsr_keypad` `event_enable` is turned on while Folio runs
     /// and restored to its previous state on exit.
     struct FsrKeypadEnableGuard {
@@ -639,7 +798,7 @@ mod linux {
     }
 
     impl FsrKeypadEnableGuard {
-        fn acquire() -> Option<Self> {
+        fn acquire() -> (Option<PathBuf>, Option<Self>) {
             for candidate in [
                 "/sys/devices/system/fsr_keypad/fsr_keypad0/event_enable",
                 "/sys/devices/platform/fsr_keypad/event_enable",
@@ -650,19 +809,21 @@ mod linux {
                     continue;
                 };
                 let prev = raw.trim().to_string();
-                if prev == "0" && std::fs::write(&path, "1").is_ok() {
+                let guard = if prev == "0" && std::fs::write(&path, "1").is_ok() {
                     println!(
                         "[kindle/input] enabled fsr_keypad event_enable at {}",
                         path.display()
                     );
-                    return Some(Self {
-                        path,
+                    Some(Self {
+                        path: path.clone(),
                         prev_value: prev,
-                    });
-                }
-                return None;
+                    })
+                } else {
+                    None
+                };
+                return (Some(path), guard);
             }
-            None
+            (None, None)
         }
     }
 
@@ -681,13 +842,35 @@ mod linux {
         mxcfb_ioctl_succeeded(ret)
     }
 
-    /// Multiplexed evdev input reader covering both Kindle Voyage `fsr_keypad` and touchscreen.
+    fn drain_evdev(file: &mut File) {
+        let fd = file.as_raw_fd();
+        for _ in 0..256 {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ret = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if ret <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+                break;
+            }
+            if read_raw_event(file).is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Multiplexed evdev input reader covering both Kindle Voyage `fsr_keypad` and touchscreen,
+    /// plus `com.lab126.powerd` suspend/resume lifecycle events.
     #[allow(dead_code)]
     pub struct KindleInput {
         keypad: Option<(File, crate::hal::mxcfb::GestureRecognizer)>,
+        fsr_enable_path: Option<PathBuf>,
         _keypad_enable_guard: Option<FsrKeypadEnableGuard>,
         touch: Option<(File, crate::hal::mxcfb::TouchRecognizer)>,
+        powerd_events: Option<PowerdEventStream>,
         power_devices: Vec<File>,
+        suspended: bool,
         epoch: std::time::Instant,
     }
 
@@ -701,7 +884,7 @@ mod linux {
             use crate::canvas::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
             let mut excluded = Vec::new();
-            let keypad_enable_guard = FsrKeypadEnableGuard::acquire();
+            let (fsr_enable_path, keypad_enable_guard) = FsrKeypadEnableGuard::acquire();
             let keypad = discover_fsr_keypad().and_then(|path| {
                 excluded.push(path.clone());
                 match File::open(&path) {
@@ -744,7 +927,8 @@ mod linux {
                             SCREEN_WIDTH,
                             SCREEN_HEIGHT,
                         )
-                        .with_calibration(swap_xy, flip_x, flip_y),
+                        .with_calibration(swap_xy, flip_x, flip_y)
+                        .with_drag_events(true),
                     ))
                 }
                 Err(err) => {
@@ -757,24 +941,33 @@ mod linux {
             }
             });
 
-            let power_devices: Vec<File> = discover_power_and_lid_devices(&excluded)
-                .into_iter()
-                .filter_map(|path| match File::open(&path) {
-                    Ok(f) => {
-                        println!("[kindle/input] attached power/lid: {}", path.display());
-                        Some(f)
-                    }
-                    Err(err) => {
-                        println!(
-                            "[kindle/input] failed to open power/lid {}: {err}",
-                            path.display()
-                        );
-                        None
-                    }
-                })
-                .collect();
+            let powerd_events = PowerdEventStream::spawn();
+            let power_devices: Vec<File> = if powerd_events.is_none() {
+                discover_power_and_lid_devices(&excluded)
+                    .into_iter()
+                    .filter_map(|path| match File::open(&path) {
+                        Ok(f) => {
+                            println!("[kindle/input] attached power/lid: {}", path.display());
+                            Some(f)
+                        }
+                        Err(err) => {
+                            println!(
+                                "[kindle/input] failed to open power/lid {}: {err}",
+                                path.display()
+                            );
+                            None
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
 
-            if keypad.is_none() && touch.is_none() && power_devices.is_empty() {
+            if keypad.is_none()
+                && touch.is_none()
+                && powerd_events.is_none()
+                && power_devices.is_empty()
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     "No Kindle keypad, touchscreen, or power/lid input device found",
@@ -783,11 +976,52 @@ mod linux {
 
             Ok(Self {
                 keypad,
+                fsr_enable_path,
                 _keypad_enable_guard: keypad_enable_guard,
                 touch,
+                powerd_events,
                 power_devices,
+                suspended: false,
                 epoch: std::time::Instant::now(),
             })
+        }
+
+        pub fn set_suspended(&mut self, suspended: bool) {
+            if self.suspended == suspended {
+                return;
+            }
+            self.suspended = suspended;
+            if suspended {
+                if let Some(path) = &self.fsr_enable_path {
+                    let _ = std::fs::write(path, "0");
+                }
+                if let Some((_, g)) = self.keypad.as_mut() {
+                    g.reset();
+                }
+                if let Some((_, t)) = self.touch.as_mut() {
+                    t.reset();
+                }
+            } else {
+                if let Some((f, t)) = self.touch.as_mut() {
+                    drain_evdev(f);
+                    t.reset();
+                }
+                if let Some((f, g)) = self.keypad.as_mut() {
+                    drain_evdev(f);
+                    g.reset();
+                }
+                if let Some(path) = &self.fsr_enable_path {
+                    let _ = std::fs::write(path, "1");
+                }
+            }
+        }
+
+        pub fn has_pending_gesture(&self) -> bool {
+            !self.suspended
+                && self
+                    .keypad
+                    .as_ref()
+                    .is_some_and(|(_, g)| g.has_pending_gesture())
         }
 
         pub fn update_calibration(&mut self, cal: crate::storage::TouchCalibration) {
@@ -804,7 +1038,23 @@ mod linux {
             &mut self,
             timeout_ms: i32,
         ) -> io::Result<Option<crate::hal::InputEvent>> {
-            let mut pfds = Vec::with_capacity(2 + self.power_devices.len());
+            if let Some(ev) = self
+                .powerd_events
+                .as_mut()
+                .and_then(|p| p.next_buffered_event())
+            {
+                return Ok(Some(ev));
+            }
+            let mut pfds = Vec::with_capacity(3 + self.power_devices.len());
+            let powerd_idx = self.powerd_events.as_ref().map(|p| {
+                let idx = pfds.len();
+                pfds.push(libc::pollfd {
+                    fd: p.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                idx
+            });
             let keypad_idx = self.keypad.as_ref().map(|(f, _)| {
                 let idx = pfds.len();
                 pfds.push(libc::pollfd {
@@ -845,6 +1095,30 @@ mod linux {
                 return Ok(self.flush_keypad(now_ms));
             }
 
+            if let Some(idx) = powerd_idx {
+                let rev = pfds[idx].revents;
+                if (rev & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0 {
+                    let (ev, closed) = if let Some(p) = self.powerd_events.as_mut() {
+                        let ev = if (rev & libc::POLLIN) != 0 {
+                            p.read_event()
+                        } else {
+                            p.next_buffered_event()
+                        };
+                        let hup = (rev & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+                        (ev, p.closed || hup)
+                    } else {
+                        (None, false)
+                    };
+                    if closed {
+                        println!("[kindle/input] powerd event stream closed");
+                        self.powerd_events = None;
+                    }
+                    if let Some(ev) = ev {
+                        return Ok(Some(ev));
+                    }
+                }
+            }
+
             for (offset, file) in self.power_devices.iter_mut().enumerate() {
                 if (pfds[power_start + offset].revents & libc::POLLIN) != 0 {
                     let raw = read_raw_event(file)?;
@@ -859,7 +1133,9 @@ mod linux {
                 && let Some((file, recognizer)) = self.touch.as_mut()
             {
                 let raw = read_raw_event(file)?;
-                if let Some(ev) = recognizer.push(raw) {
+                if !self.suspended
+                    && let Some(ev) = recognizer.push(raw)
+                {
                     return Ok(Some(ev));
                 }
             }
@@ -869,16 +1145,21 @@ mod linux {
                 && let Some((file, gestures)) = self.keypad.as_mut()
             {
                 let raw = read_raw_event(file)?;
-                if let Some(ev) = gestures.push(raw, now_ms) {
-                    return Ok(Some(ev));
+                if !self.suspended {
+                    if let Some(ev) = gestures.push(raw, now_ms) {
+                        return Ok(Some(ev));
+                    }
+                    return Ok(gestures.flush(now_ms));
                 }
-                return Ok(gestures.flush(now_ms));
             }
 
             Ok(self.flush_keypad(now_ms))
         }
 
         fn flush_keypad(&mut self, now_ms: u64) -> Option<crate::hal::InputEvent> {
+            if self.suspended {
+                return None;
+            }
             self.keypad
                 .as_mut()
                 .and_then(|(_, gestures)| gestures.flush(now_ms))
@@ -1097,72 +1378,197 @@ impl Haptic for KindleHaptic {
     }
 }
 
-/// Kindle Voyage battery & frontlight sysfs controller.
+/// Kindle Voyage battery & frontlight controller with cached LIPC metadata so
+/// per-page-turn `status()` calls only touch fast kernel sysfs (zero subprocesses).
 #[derive(Default)]
 #[allow(dead_code)]
-pub struct KindleControls;
+pub struct KindleControls {
+    cached_lipc_fl: Option<u8>,
+    cached_auto_fl: Option<bool>,
+    cached_wifi: Option<bool>,
+}
+
+fn read_battery_sysfs() -> (Option<u8>, bool) {
+    let wario_cap = "/sys/devices/system/wario_battery/wario_battery0/battery_capacity";
+    if let Ok(raw) = std::fs::read_to_string(wario_cap)
+        && let Ok(pct) = raw.trim().trim_end_matches('%').trim().parse::<u8>()
+    {
+        let wario_chg = "/sys/devices/system/wario_charger/wario_charger0/charging";
+        let charging = std::fs::read_to_string(wario_chg).ok().is_some_and(|st| {
+            let s = st.trim();
+            s == "1" || s.eq_ignore_ascii_case("charging")
+        });
+        return (Some(pct.min(100)), charging);
+    }
+    for dir in [
+        "/sys/class/power_supply/max77696-battery",
+        "/sys/class/power_supply/battery",
+        "/sys/class/power_supply/BAT0",
+    ] {
+        let cap_path = Path::new(dir).join("capacity");
+        if let Ok(raw) = std::fs::read_to_string(&cap_path)
+            && let Ok(pct) = raw.trim().parse::<u8>()
+        {
+            let st_path = Path::new(dir).join("status");
+            let charging = std::fs::read_to_string(&st_path)
+                .ok()
+                .is_some_and(|st| st.trim().eq_ignore_ascii_case("charging"));
+            return (Some(pct.min(100)), charging);
+        }
+    }
+    (None, false)
+}
+
+fn read_frontlight_sysfs_fallback() -> Option<u8> {
+    if let Ok(raw) =
+        std::fs::read_to_string("/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity")
+        && let Ok(val) = raw.trim().parse::<u8>()
+    {
+        return Some(frontlight_raw_to_pct(val));
+    }
+    if let Ok(raw) = std::fs::read_to_string("/sys/class/backlight/max77696-bl/brightness")
+        && let Ok(val) = raw.trim().parse::<u32>()
+    {
+        let max_bl = std::fs::read_to_string("/sys/class/backlight/max77696-bl/max_brightness")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&m| m > 0)
+            .unwrap_or(4095);
+        return Some(((val.min(max_bl) as f64 * 100.0) / max_bl as f64).round() as u8);
+    }
+    None
+}
 
 impl HardwareControls for KindleControls {
     fn status(&self) -> DeviceStatus {
-        let mut status = DeviceStatus::default();
-        // Prefer Kindle Voyage (Wario) native battery/charger sysfs nodes first.
-        let wario_cap = "/sys/devices/system/wario_battery/wario_battery0/battery_capacity";
-        if let Ok(raw) = std::fs::read_to_string(wario_cap)
-            && let Ok(pct) = raw.trim().trim_end_matches('%').trim().parse::<u8>()
-        {
-            status.battery_pct = Some(pct.min(100));
-            let wario_chg = "/sys/devices/system/wario_charger/wario_charger0/charging";
-            if let Ok(st) = std::fs::read_to_string(wario_chg) {
-                let s = st.trim();
-                status.charging = s == "1" || s.eq_ignore_ascii_case("charging");
-            }
+        let (battery_pct, charging) = read_battery_sysfs();
+        let sysfs_bl_zero = std::fs::read_to_string("/sys/class/backlight/max77696-bl/brightness")
+            .ok()
+            .is_some_and(|s| s.trim() == "0");
+        let frontlight_pct = if sysfs_bl_zero {
+            Some(0)
         } else {
-            for dir in [
-                "/sys/class/power_supply/max77696-battery",
-                "/sys/class/power_supply/battery",
-                "/sys/class/power_supply/BAT0",
-            ] {
-                let cap_path = Path::new(dir).join("capacity");
-                if let Ok(raw) = std::fs::read_to_string(&cap_path)
-                    && let Ok(pct) = raw.trim().parse::<u8>()
-                {
-                    status.battery_pct = Some(pct.min(100));
-                    let st_path = Path::new(dir).join("status");
-                    if let Ok(st) = std::fs::read_to_string(&st_path) {
-                        status.charging = st.trim().eq_ignore_ascii_case("charging");
-                    }
-                    break;
-                }
-            }
+            self.cached_lipc_fl.or_else(read_frontlight_sysfs_fallback)
+        };
+        DeviceStatus {
+            battery_pct,
+            charging,
+            frontlight_pct,
+            auto_frontlight: self.cached_auto_fl,
+            wifi_enabled: self.cached_wifi,
         }
-        for fl_path in [
-            "/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity",
-            "/sys/class/backlight/max77696-bl/brightness",
-        ] {
-            if let Ok(raw) = std::fs::read_to_string(fl_path)
-                && let Ok(val) = raw.trim().parse::<u8>()
-            {
-                status.frontlight_pct = Some(frontlight_raw_to_pct(val));
-                break;
-            }
+    }
+
+    fn sync_status(&mut self) -> DeviceStatus {
+        let sysfs_bl_zero = std::fs::read_to_string("/sys/class/backlight/max77696-bl/brightness")
+            .ok()
+            .is_some_and(|s| s.trim() == "0");
+        if let Some(fl_raw) =
+            lipc_get_prop("com.lab126.powerd", "flIntensity").and_then(|s| s.parse::<u8>().ok())
+        {
+            self.cached_lipc_fl = Some(if sysfs_bl_zero {
+                0
+            } else {
+                frontlight_raw_to_pct(fl_raw)
+            });
+        } else {
+            self.cached_lipc_fl = read_frontlight_sysfs_fallback();
         }
-        status
+        self.cached_auto_fl =
+            lipc_get_prop("com.lab126.powerd", "flAuto").and_then(|s| match s.as_str() {
+                "1" => Some(true),
+                "0" => Some(false),
+                _ => None,
+            });
+        #[cfg(target_os = "linux")]
+        {
+            self.cached_wifi = crate::transfer::probe_wifi_status().enabled;
+        }
+        self.status()
     }
 
     fn set_frontlight(&mut self, pct: u8) -> io::Result<()> {
-        let raw_val = frontlight_pct_to_raw(pct);
-        for fl_path in [
-            "/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity",
-            "/sys/class/backlight/max77696-bl/brightness",
-        ] {
-            if Path::new(fl_path).exists() {
-                return std::fs::write(fl_path, raw_val.to_string());
+        let pct = pct.min(100);
+        let raw_level = frontlight_pct_to_raw(pct);
+        let lipc_res = lipc_set_int_prop("com.lab126.powerd", "flIntensity", raw_level as i32);
+        if pct == 0 {
+            // On Kindle Voyage (`canTurnFrontlightOff = false`), explicitly zero sysfs
+            // backlight so LEDs turn completely off instead of staying dimly lit.
+            for fl_path in [
+                "/sys/class/backlight/max77696-bl/brightness",
+                "/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity",
+            ] {
+                if Path::new(fl_path).exists() {
+                    let _ = std::fs::write(fl_path, "0");
+                }
             }
+        }
+        if lipc_res.is_ok() {
+            self.cached_lipc_fl = Some(pct);
+            return Ok(());
+        }
+        let tps_path = "/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity";
+        if Path::new(tps_path).exists() {
+            std::fs::write(tps_path, raw_level.to_string())?;
+            self.cached_lipc_fl = Some(pct);
+            return Ok(());
+        }
+        let bl_path = "/sys/class/backlight/max77696-bl/brightness";
+        if Path::new(bl_path).exists() {
+            let max_bl = std::fs::read_to_string("/sys/class/backlight/max77696-bl/max_brightness")
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .filter(|&m| m > 0)
+                .unwrap_or(4095);
+            std::fs::write(bl_path, scale_frontlight_sysfs(pct, max_bl).to_string())?;
+            self.cached_lipc_fl = Some(pct);
+            return Ok(());
         }
         Err(io::Error::new(
             io::ErrorKind::NotFound,
             "Kindle frontlight sysfs node not found",
         ))
+    }
+
+    fn set_auto_frontlight(&mut self, enabled: bool) -> io::Result<()> {
+        let res = lipc_set_int_prop("com.lab126.powerd", "flAuto", if enabled { 1 } else { 0 });
+        if res.is_ok() {
+            self.cached_auto_fl = Some(enabled);
+        }
+        res
+    }
+
+    fn request_system_suspend(&mut self) -> io::Result<()> {
+        if lipc_set_int_prop("com.lab126.powerd", "powerButton", 1).is_ok() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let status = std::process::Command::new("powerd_test")
+                .arg("-p")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(io::Error::other(format!("powerd_test -p failed: {status}")))
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        Ok(())
+    }
+
+    fn set_prevent_screensaver(&mut self, prevent: bool) -> io::Result<()> {
+        lipc_set_int_prop(
+            "com.lab126.powerd",
+            "preventScreenSaver",
+            if prevent { 1 } else { 0 },
+        )
+    }
+
+    fn reset_idle_timer(&mut self) {
+        let _ = lipc_set_int_prop("com.lab126.powerd", "touchScreenSaverTimeout", 1);
     }
 }
 
@@ -1347,6 +1753,7 @@ pub fn probe_hardware_report() -> String {
             "/sys/class/power_supply/max77696-battery/status",
             "/sys/devices/system/fl_tps6116x/fl_tps6116x0/fl_intensity",
             "/sys/class/backlight/max77696-bl/brightness",
+            "/sys/class/backlight/max77696-bl/max_brightness",
             "/sys/devices/system/fsr_keypad/fsr_keypad0/event_enable",
             "/sys/devices/platform/fsr_keypad/event_enable",
             "/sys/devices/system/drv26xx_haptics/drv26xx_haptics0/program_fade",
@@ -1367,12 +1774,24 @@ pub fn probe_hardware_report() -> String {
                 let _ = writeln!(out, "{node}: exists=false");
             }
         }
-        let st = KindleControls.status();
+        let st = KindleControls::default().sync_status();
         let _ = writeln!(
             out,
-            "status: battery={:?}% charging={} frontlight={:?}%",
-            st.battery_pct, st.charging, st.frontlight_pct
+            "status: battery={:?}% charging={} frontlight={:?}% auto_fl={:?} wifi={:?}",
+            st.battery_pct, st.charging, st.frontlight_pct, st.auto_frontlight, st.wifi_enabled
         );
+        let _ = writeln!(out, "\n[powerd]");
+        for prop in [
+            "flIntensity",
+            "flAuto",
+            "alsLux",
+            "preventScreenSaver",
+            "state",
+        ] {
+            let val =
+                lipc_get_prop("com.lab126.powerd", prop).unwrap_or_else(|| "<unavailable>".into());
+            let _ = writeln!(out, "com.lab126.powerd.{prop}={val}");
+        }
 
         let _ = writeln!(out, "\n[dual_boot]");
         for path_str in [
@@ -1434,5 +1853,28 @@ mod tests {
         assert!(!mxcfb_ioctl_succeeded(-1));
         assert!(mxcfb_ioctl_succeeded(0));
         assert!(mxcfb_ioctl_succeeded(450));
+    }
+
+    #[test]
+    fn scale_frontlight_sysfs_matches_max_brightness() {
+        assert_eq!(scale_frontlight_sysfs(0, 4095), 0);
+        assert_eq!(scale_frontlight_sysfs(50, 4095), 2048);
+        assert_eq!(scale_frontlight_sysfs(100, 4095), 4095);
+        assert_eq!(scale_frontlight_sysfs(120, 24), 24);
+        assert_eq!(scale_frontlight_sysfs(50, 0), 0);
+    }
+
+    #[test]
+    fn parse_powerd_event_line_maps_suspend_and_resume() {
+        assert_eq!(
+            parse_powerd_event_line("goingToScreenSaver 2"),
+            Some(crate::hal::InputEvent::SystemSuspend)
+        );
+        assert_eq!(
+            parse_powerd_event_line("outOfScreenSaver 6\n"),
+            Some(crate::hal::InputEvent::SystemResume)
+        );
+        assert_eq!(parse_powerd_event_line("t1TimerReset"), None);
+        assert_eq!(parse_powerd_event_line("   "), None);
     }
 }

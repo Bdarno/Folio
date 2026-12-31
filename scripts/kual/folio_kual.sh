@@ -26,7 +26,6 @@ IPTABLES_OPENED=0
 TRANSFER_PORT="${FOLIO_TRANSFER_PORT:-8088}"
 FB_DUMP="/var/tmp/folio-fb.dump"
 FB_SAVED=0
-SCREENSAVER_LOCKED=0
 
 stage_bin() {
     if [ ! -f "${BIN_SRC}" ]; then
@@ -72,11 +71,8 @@ cleanup() {
         fi
         GUI_STOPPED=0
     fi
-    if [ "${SCREENSAVER_LOCKED}" -eq 1 ]; then
-        if command -v lipc-set-prop >/dev/null 2>&1; then
-            lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
-        fi
-        SCREENSAVER_LOCKED=0
+    if command -v lipc-set-prop >/dev/null 2>&1; then
+        lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
     fi
     echo "$(date '+%Y-%m-%d %H:%M:%S') [INFO] Folio action=${ACTION} exited rc=${RC}" >> "${LOG_FILE}"
 }
@@ -89,9 +85,9 @@ suspend_gui() {
             fi
         fi
     fi
+    # Clear any stale preventScreenSaver lock so powerd can enter real Suspend-to-RAM.
     if command -v lipc-set-prop >/dev/null 2>&1; then
-        lipc-set-prop com.lab126.powerd preventScreenSaver 1 >/dev/null 2>&1 || true
-        SCREENSAVER_LOCKED=1
+        lipc-set-prop com.lab126.powerd preventScreenSaver 0 >/dev/null 2>&1 || true
     fi
     if [ "${FOLIO_KEEP_GUI:-0}" = "1" ]; then
         return 0

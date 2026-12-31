@@ -144,6 +144,9 @@ pub enum AppCommand {
     ToggleAutoCrop,
     ToggleHaptic,
     SetFrontlight(u8),
+    ToggleAutoFrontlight,
+    SetIdleStandby(u64),
+    ToggleAutoWifiOff,
     AdjustFontSize(i8),
     AdjustLineSpacing(i8),
     CyclePageMargin,
@@ -220,6 +223,9 @@ pub struct App {
     wifi_status: crate::transfer::WifiStatus,
     last_transfer_change: usize,
     pending_frontlight: Option<u8>,
+    pending_auto_frontlight: Option<bool>,
+    pending_system_suspend: bool,
+    pending_wifi_enabled: Option<bool>,
     saved_frontlight_before_sleep: Option<u8>,
     jump_history: Vec<(usize, usize)>,
     last_page_turn_at: std::time::Instant,
@@ -303,6 +309,9 @@ impl App {
             wifi_status: crate::transfer::WifiStatus::default(),
             last_transfer_change: 0,
             pending_frontlight: None,
+            pending_auto_frontlight: None,
+            pending_system_suspend: false,
+            pending_wifi_enabled: None,
             saved_frontlight_before_sleep: None,
             jump_history: Vec::new(),
             last_page_turn_at: std::time::Instant::now(),
@@ -354,6 +363,33 @@ impl App {
             InputEvent::Quit => self.handle_command(AppCommand::Quit),
             InputEvent::Tap { x, y } => self.handle_tap(x, y),
             InputEvent::Swipe(dir) => self.handle_swipe(dir),
+            InputEvent::Drag {
+                start_x,
+                start_y,
+                end_x,
+                end_y: _,
+            } => {
+                if matches!(self.view, View::Standby { .. }) {
+                    return None;
+                }
+                if matches!(
+                    self.view,
+                    View::Reader {
+                        show_menu: true,
+                        ..
+                    }
+                ) {
+                    let hit = ui::menu_drag_hit(start_x, start_y, end_x, self.menu_tab);
+                    if !matches!(hit, ui::MenuHit::None) {
+                        return self.execute_menu_hit(hit);
+                    }
+                }
+                self.handle_swipe(if end_x < start_x {
+                    SwipeDir::Left
+                } else {
+                    SwipeDir::Right
+                })
+            }
             InputEvent::EdgeSwipe { left_edge, up } => {
                 if left_edge
                     && self.state.edge_brightness
@@ -367,12 +403,33 @@ impl App {
                     )
                 {
                     let delta = if up { 10 } else { -10 };
-                    self.adjust_frontlight(delta);
+                    let switched_from_auto = self.adjust_frontlight(delta);
                     let pct = self.device_status.frontlight_pct.unwrap_or(0);
-                    self.hud_toast = Some((format!("前光 {pct}%"), Some(pct)));
+                    let msg = if switched_from_auto {
+                        format!("前光 {pct}% · 手动")
+                    } else {
+                        format!("前光 {pct}%")
+                    };
+                    self.hud_toast = Some((msg, Some(pct)));
                     Some(RefreshMode::Fast)
                 } else {
                     self.handle_swipe(if up { SwipeDir::Up } else { SwipeDir::Down })
+                }
+            }
+            InputEvent::SystemSuspend => {
+                if matches!(self.view, View::Standby { .. }) {
+                    None
+                } else {
+                    let return_to_home =
+                        matches!(self.view, View::Home { .. } | View::ShelfActions { .. });
+                    Some(self.enter_standby(return_to_home, false))
+                }
+            }
+            InputEvent::SystemResume => {
+                if let View::Standby { return_to_home } = self.view {
+                    Some(self.wake_from_standby(return_to_home))
+                } else {
+                    Some(RefreshMode::Full)
                 }
             }
             InputEvent::PowerToggle => {
@@ -381,7 +438,7 @@ impl App {
                 } else {
                     let return_to_home =
                         matches!(self.view, View::Home { .. } | View::ShelfActions { .. });
-                    Some(self.enter_standby(return_to_home))
+                    Some(self.enter_standby(return_to_home, true))
                 }
             }
             InputEvent::LidClosed => {
@@ -390,7 +447,7 @@ impl App {
                 } else {
                     let return_to_home =
                         matches!(self.view, View::Home { .. } | View::ShelfActions { .. });
-                    Some(self.enter_standby(return_to_home))
+                    Some(self.enter_standby(return_to_home, true))
                 }
             }
             InputEvent::LidOpened => {
@@ -401,6 +458,10 @@ impl App {
                 }
             }
             InputEvent::PagePress { button, kind } => {
+                // Never wake from Standby on accidental bezel PagePress brush.
+                if matches!(self.view, View::Standby { .. }) {
+                    return None;
+                }
                 let forward = (button == PagePressButton::Right) != self.state.left_handed;
                 self.handle_command(match kind {
                     PressKind::Short if forward => AppCommand::PageNext,
@@ -521,6 +582,10 @@ impl App {
         } else {
             dir
         };
+        if matches!(self.view, View::Standby { .. }) {
+            // Never wake from Standby on casual screen swipe.
+            return None;
+        }
         match logical_dir {
             SwipeDir::Left => match self.view {
                 View::Toc { .. }
@@ -557,7 +622,6 @@ impl App {
                 | View::Home { .. } => self.page_list_view(true),
                 View::TocJump { .. }
                 | View::Dictionary { .. }
-                | View::Standby { .. }
                 | View::Transfer { .. }
                 | View::ConfirmHandoff { .. } => self.handle_command(AppCommand::Back),
                 _ => None,
@@ -574,9 +638,7 @@ impl App {
                 | View::Highlights { .. }
                 | View::Files { .. }
                 | View::Home { .. } => self.page_list_view(false),
-                View::Standby { .. } | View::Transfer { .. } => {
-                    self.handle_command(AppCommand::Back)
-                }
+                View::Transfer { .. } => self.handle_command(AppCommand::Back),
                 _ => None,
             },
         }
@@ -584,6 +646,113 @@ impl App {
 
     pub fn take_pending_frontlight(&mut self) -> Option<u8> {
         self.pending_frontlight.take()
+    }
+
+    pub fn take_pending_auto_frontlight(&mut self) -> Option<bool> {
+        self.pending_auto_frontlight.take()
+    }
+
+    pub fn take_pending_system_suspend(&mut self) -> bool {
+        let pending = self.pending_system_suspend;
+        self.pending_system_suspend = false;
+        pending
+    }
+
+    pub fn take_pending_wifi_enabled(&mut self) -> Option<bool> {
+        self.pending_wifi_enabled.take()
+    }
+
+    pub fn effective_auto_frontlight(&self) -> bool {
+        self.state
+            .auto_frontlight
+            .or(self.device_status.auto_frontlight)
+            .unwrap_or(false)
+    }
+
+    fn execute_menu_hit(&mut self, hit: ui::MenuHit) -> Option<RefreshMode> {
+        use ui::{MenuAction, MenuHit};
+        match hit {
+            MenuHit::Close => {
+                self.view = View::Reader {
+                    show_menu: false,
+                    menu_selected: 0,
+                };
+                Some(RefreshMode::Partial)
+            }
+            MenuHit::TopHome => self.handle_command(AppCommand::OpenHome),
+            MenuHit::TopToc => self.handle_command(AppCommand::OpenToc),
+            MenuHit::TopSelect => {
+                self.view = View::SelectParagraph { selected: 0 };
+                Some(RefreshMode::Fast)
+            }
+            MenuHit::TopBookmark => self.handle_command(AppCommand::ToggleBookmark),
+            MenuHit::TopJumpOrHighlights => {
+                if self.can_jump_back() {
+                    self.handle_command(AppCommand::JumpBack)
+                } else {
+                    self.handle_command(AppCommand::OpenHighlights)
+                }
+            }
+            MenuHit::TopFullRefresh => self.handle_command(AppCommand::ForceFullRefresh),
+            MenuHit::PrevChapter => self.handle_command(AppCommand::PrevChapter),
+            MenuHit::NextChapter => self.handle_command(AppCommand::NextChapter),
+            MenuHit::ScrubPercent(pct) => {
+                self.jump_to_percent_keep_menu(pct);
+                Some(RefreshMode::Full)
+            }
+            MenuHit::SelectTab(tab) => {
+                self.menu_tab = tab;
+                self.view = View::Reader {
+                    show_menu: true,
+                    menu_selected: 0,
+                };
+                Some(RefreshMode::Fast)
+            }
+            MenuHit::Action(act) => match act {
+                MenuAction::FontSizeDelta(d) => self.handle_command(AppCommand::AdjustFontSize(d)),
+                MenuAction::CyclePreset => self.handle_command(AppCommand::CyclePreset),
+                MenuAction::LineSpacingDelta(d) => {
+                    self.handle_command(AppCommand::AdjustLineSpacing(d))
+                }
+                MenuAction::CycleMargin => self.handle_command(AppCommand::CyclePageMargin),
+                MenuAction::OpenFontPicker => self.handle_command(AppCommand::OpenFontPicker),
+                MenuAction::InkDelta(d) => self.handle_command(AppCommand::AdjustInk(d)),
+                MenuAction::ToggleAutoCrop => self.handle_command(AppCommand::ToggleAutoCrop),
+                MenuAction::FrontlightDelta(d) => {
+                    self.handle_command(AppCommand::AdjustFrontlight(d))
+                }
+                MenuAction::SetFrontlight(pct) => {
+                    self.handle_command(AppCommand::SetFrontlight(pct))
+                }
+                MenuAction::ToggleAutoFrontlight => {
+                    self.handle_command(AppCommand::ToggleAutoFrontlight)
+                }
+                MenuAction::SetIdleStandby(secs) => {
+                    self.handle_command(AppCommand::SetIdleStandby(secs))
+                }
+                MenuAction::ToggleWifi => self.handle_command(AppCommand::ToggleWifi),
+                MenuAction::ToggleAutoWifiOff => self.handle_command(AppCommand::ToggleAutoWifiOff),
+                MenuAction::ToggleInvert => self.handle_command(AppCommand::ToggleInvert),
+                MenuAction::ToggleLandscape => self.handle_command(AppCommand::ToggleLandscape),
+                MenuAction::CycleFullRefresh => self.handle_command(AppCommand::CycleFullRefresh),
+                MenuAction::CycleWaveform => self.handle_command(AppCommand::CycleWaveform),
+                MenuAction::CyclePageTurnAnim => self.handle_command(AppCommand::CyclePageTurnAnim),
+                MenuAction::SetTapZone(mode) => self.handle_command(AppCommand::SetTapZone(mode)),
+                MenuAction::ToggleLeftHanded => self.handle_command(AppCommand::ToggleLeftHanded),
+                MenuAction::ToggleEdgeBrightness => {
+                    self.handle_command(AppCommand::ToggleEdgeBrightness)
+                }
+                MenuAction::ToggleHaptic => self.handle_command(AppCommand::ToggleHaptic),
+                MenuAction::CycleFooterMode => self.handle_command(AppCommand::CycleFooterMode),
+                MenuAction::CycleStandbyMode => self.handle_command(AppCommand::CycleStandbyMode),
+                MenuAction::OpenStandby => self.handle_command(AppCommand::OpenStandby),
+                MenuAction::OpenTransfer => self.handle_command(AppCommand::OpenTransfer),
+                MenuAction::OpenHighlights => self.handle_command(AppCommand::OpenHighlights),
+                MenuAction::OpenVoyagerOs => self.handle_command(AppCommand::OpenVoyagerOs),
+                MenuAction::QuitFolio => self.handle_command(AppCommand::Quit),
+            },
+            MenuHit::None => None,
+        }
     }
 
     /// Screen tap hit-testing matching `ui.rs` coordinates 1:1.
@@ -621,7 +790,8 @@ impl App {
                 self.view = View::SelectParagraph { selected };
                 Some(RefreshMode::Fast)
             }
-            View::Standby { .. } => self.handle_command(AppCommand::Back),
+            // Never wake from Standby on accidental screen touch.
+            View::Standby { .. } => None,
             View::Transfer { .. } => match ui::transfer_footer_at(x, y) {
                 Some(ui::TransferFooterAction::ToggleWifi) => {
                     self.handle_command(AppCommand::ToggleWifi)
@@ -712,103 +882,8 @@ impl App {
             View::Reader {
                 show_menu: true, ..
             } => {
-                use ui::{MenuAction, MenuHit};
-                match ui::menu_hit_at(x, y, self.menu_tab, self.can_jump_back()) {
-                    MenuHit::Close => {
-                        self.view = View::Reader {
-                            show_menu: false,
-                            menu_selected: 0,
-                        };
-                        Some(RefreshMode::Partial)
-                    }
-                    MenuHit::TopHome => self.handle_command(AppCommand::OpenHome),
-                    MenuHit::TopToc => self.handle_command(AppCommand::OpenToc),
-                    MenuHit::TopSelect => {
-                        self.view = View::SelectParagraph { selected: 0 };
-                        Some(RefreshMode::Fast)
-                    }
-                    MenuHit::TopBookmark => self.handle_command(AppCommand::ToggleBookmark),
-                    MenuHit::TopJumpOrHighlights => {
-                        if self.can_jump_back() {
-                            self.handle_command(AppCommand::JumpBack)
-                        } else {
-                            self.handle_command(AppCommand::OpenHighlights)
-                        }
-                    }
-                    MenuHit::TopFullRefresh => self.handle_command(AppCommand::ForceFullRefresh),
-                    MenuHit::PrevChapter => self.handle_command(AppCommand::PrevChapter),
-                    MenuHit::NextChapter => self.handle_command(AppCommand::NextChapter),
-                    MenuHit::ScrubPercent(pct) => {
-                        self.jump_to_percent_keep_menu(pct);
-                        Some(RefreshMode::Full)
-                    }
-                    MenuHit::SelectTab(tab) => {
-                        self.menu_tab = tab;
-                        self.view = View::Reader {
-                            show_menu: true,
-                            menu_selected: 0,
-                        };
-                        Some(RefreshMode::Fast)
-                    }
-                    MenuHit::Action(act) => match act {
-                        MenuAction::FontSizeDelta(d) => {
-                            self.handle_command(AppCommand::AdjustFontSize(d))
-                        }
-                        MenuAction::CyclePreset => self.handle_command(AppCommand::CyclePreset),
-                        MenuAction::LineSpacingDelta(d) => {
-                            self.handle_command(AppCommand::AdjustLineSpacing(d))
-                        }
-                        MenuAction::CycleMargin => self.handle_command(AppCommand::CyclePageMargin),
-                        MenuAction::OpenFontPicker => {
-                            self.handle_command(AppCommand::OpenFontPicker)
-                        }
-                        MenuAction::InkDelta(d) => self.handle_command(AppCommand::AdjustInk(d)),
-                        MenuAction::ToggleAutoCrop => {
-                            self.handle_command(AppCommand::ToggleAutoCrop)
-                        }
-                        MenuAction::FrontlightDelta(d) => {
-                            self.handle_command(AppCommand::AdjustFrontlight(d))
-                        }
-                        MenuAction::SetFrontlight(pct) => {
-                            self.handle_command(AppCommand::SetFrontlight(pct))
-                        }
-                        MenuAction::ToggleInvert => self.handle_command(AppCommand::ToggleInvert),
-                        MenuAction::ToggleLandscape => {
-                            self.handle_command(AppCommand::ToggleLandscape)
-                        }
-                        MenuAction::CycleFullRefresh => {
-                            self.handle_command(AppCommand::CycleFullRefresh)
-                        }
-                        MenuAction::CycleWaveform => self.handle_command(AppCommand::CycleWaveform),
-                        MenuAction::CyclePageTurnAnim => {
-                            self.handle_command(AppCommand::CyclePageTurnAnim)
-                        }
-                        MenuAction::SetTapZone(mode) => {
-                            self.handle_command(AppCommand::SetTapZone(mode))
-                        }
-                        MenuAction::ToggleLeftHanded => {
-                            self.handle_command(AppCommand::ToggleLeftHanded)
-                        }
-                        MenuAction::ToggleEdgeBrightness => {
-                            self.handle_command(AppCommand::ToggleEdgeBrightness)
-                        }
-                        MenuAction::ToggleHaptic => self.handle_command(AppCommand::ToggleHaptic),
-                        MenuAction::CycleFooterMode => {
-                            self.handle_command(AppCommand::CycleFooterMode)
-                        }
-                        MenuAction::CycleStandbyMode => {
-                            self.handle_command(AppCommand::CycleStandbyMode)
-                        }
-                        MenuAction::OpenStandby => self.handle_command(AppCommand::OpenStandby),
-                        MenuAction::OpenTransfer => self.handle_command(AppCommand::OpenTransfer),
-                        MenuAction::OpenHighlights => {
-                            self.handle_command(AppCommand::OpenHighlights)
-                        }
-                        MenuAction::OpenVoyagerOs => self.handle_command(AppCommand::OpenVoyagerOs),
-                        MenuAction::QuitFolio => self.handle_command(AppCommand::Quit),
-                    },
-                    MenuHit::None => None,
-                }
+                let hit = ui::menu_hit_at(x, y, self.menu_tab, self.can_jump_back());
+                self.execute_menu_hit(hit)
             }
             View::ShelfActions { action, .. } => {
                 let cmd = match ui::shelf_button_at(action, x, y)? {
@@ -1731,12 +1806,7 @@ impl App {
                         self.persist_state();
                         Some(RefreshMode::Full)
                     }
-                    AppCommand::OpenStandby => {
-                        self.view = View::Standby {
-                            return_to_home: true,
-                        };
-                        Some(RefreshMode::Full)
-                    }
+                    AppCommand::OpenStandby => Some(self.enter_standby(true, true)),
                     AppCommand::CycleStandbyMode => {
                         self.state.standby_mode = self.state.standby_mode.next();
                         self.persist_state();
@@ -2060,10 +2130,31 @@ impl App {
                     Some(RefreshMode::Fast)
                 }
                 AppCommand::SetFrontlight(pct) => {
-                    let next = pct.min(100);
-                    self.device_status.frontlight_pct = Some(next);
-                    self.state.frontlight_pct = Some(next);
-                    self.pending_frontlight = Some(next);
+                    self.set_manual_frontlight(pct);
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ToggleAutoFrontlight => {
+                    self.toggle_auto_frontlight();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::SetIdleStandby(secs) => {
+                    self.state.idle_standby_secs = secs;
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ToggleWifi => {
+                    let cur = self.device_status.wifi_enabled.unwrap_or(false);
+                    let next = !cur;
+                    self.device_status.wifi_enabled = Some(next);
+                    self.pending_wifi_enabled = Some(next);
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ToggleAutoWifiOff => {
+                    self.state.auto_wifi_off = !self.state.auto_wifi_off;
+                    if self.state.auto_wifi_off {
+                        self.device_status.wifi_enabled = Some(false);
+                        self.pending_wifi_enabled = Some(false);
+                    }
                     self.persist_state();
                     Some(RefreshMode::Fast)
                 }
@@ -2102,7 +2193,8 @@ impl App {
                 }
                 AppCommand::AdjustInk(delta) => {
                     self.state.ink_gamma_offset =
-                        (self.state.ink_gamma_offset + delta).clamp(-0.5, 0.8);
+                        (((self.state.ink_gamma_offset + delta).clamp(-0.5, 0.8)) * 100.0).round()
+                            / 100.0;
                     self.persist_state();
                     Some(RefreshMode::Full)
                 }
@@ -2138,12 +2230,7 @@ impl App {
                     };
                     Some(RefreshMode::Full)
                 }
-                AppCommand::OpenStandby => {
-                    self.view = View::Standby {
-                        return_to_home: false,
-                    };
-                    Some(RefreshMode::Full)
-                }
+                AppCommand::OpenStandby => Some(self.enter_standby(false, true)),
                 AppCommand::CycleStandbyMode => {
                     self.state.standby_mode = self.state.standby_mode.next();
                     self.persist_state();
@@ -2227,10 +2314,31 @@ impl App {
                     None
                 }
                 AppCommand::SetFrontlight(pct) => {
-                    let next = pct.min(100);
-                    self.device_status.frontlight_pct = Some(next);
-                    self.state.frontlight_pct = Some(next);
-                    self.pending_frontlight = Some(next);
+                    self.set_manual_frontlight(pct);
+                    None
+                }
+                AppCommand::ToggleAutoFrontlight => {
+                    self.toggle_auto_frontlight();
+                    None
+                }
+                AppCommand::SetIdleStandby(secs) => {
+                    self.state.idle_standby_secs = secs;
+                    self.persist_state();
+                    None
+                }
+                AppCommand::ToggleWifi => {
+                    let cur = self.device_status.wifi_enabled.unwrap_or(false);
+                    let next = !cur;
+                    self.device_status.wifi_enabled = Some(next);
+                    self.pending_wifi_enabled = Some(next);
+                    None
+                }
+                AppCommand::ToggleAutoWifiOff => {
+                    self.state.auto_wifi_off = !self.state.auto_wifi_off;
+                    if self.state.auto_wifi_off {
+                        self.device_status.wifi_enabled = Some(false);
+                        self.pending_wifi_enabled = Some(false);
+                    }
                     self.persist_state();
                     None
                 }
@@ -2274,7 +2382,8 @@ impl App {
                 }
                 AppCommand::AdjustInk(delta) => {
                     self.state.ink_gamma_offset =
-                        (self.state.ink_gamma_offset + delta).clamp(-0.5, 0.8);
+                        (((self.state.ink_gamma_offset + delta).clamp(-0.5, 0.8)) * 100.0).round()
+                            / 100.0;
                     self.persist_state();
                     Some(RefreshMode::Full)
                 }
@@ -2310,7 +2419,7 @@ impl App {
                     Some(RefreshMode::Full)
                 }
                 AppCommand::JumpBack => self.jump_back(),
-                AppCommand::OpenStandby => Some(self.enter_standby(false)),
+                AppCommand::OpenStandby => Some(self.enter_standby(false, true)),
                 AppCommand::CycleStandbyMode => {
                     self.state.standby_mode = self.state.standby_mode.next();
                     self.persist_state();
@@ -2594,6 +2703,10 @@ impl App {
                         haptic_enabled: self.state.haptic_enabled,
                         footer_mode_label: self.state.footer_mode.label(),
                         standby_mode_label: self.state.standby_mode.label(),
+                        auto_frontlight: self.effective_auto_frontlight(),
+                        idle_standby_secs: self.state.idle_standby_secs,
+                        auto_wifi_off: self.state.auto_wifi_off,
+                        wifi_enabled: self.device_status.wifi_enabled,
                         device_status: self.device_status,
                         today_mins,
                         today_pages,
@@ -2719,17 +2832,48 @@ impl App {
         self.persist_progress();
     }
 
-    fn adjust_frontlight(&mut self, delta: i8) {
+    fn set_manual_frontlight(&mut self, pct: u8) -> bool {
+        let next = pct.min(100);
+        let was_auto = self.effective_auto_frontlight();
+        self.device_status.frontlight_pct = Some(next);
+        self.state.frontlight_pct = Some(next);
+        self.pending_frontlight = Some(next);
+        if was_auto || self.state.auto_frontlight != Some(false) {
+            self.state.auto_frontlight = Some(false);
+            self.device_status.auto_frontlight = Some(false);
+            self.pending_auto_frontlight = Some(false);
+        }
+        self.persist_state();
+        was_auto
+    }
+
+    fn toggle_auto_frontlight(&mut self) {
+        let next = !self.effective_auto_frontlight();
+        self.state.auto_frontlight = Some(next);
+        self.device_status.auto_frontlight = Some(next);
+        self.pending_auto_frontlight = Some(next);
+        if !next {
+            // Lock brightness at the current reading so turning off auto doesn't jump.
+            let cur = self
+                .device_status
+                .frontlight_pct
+                .or(self.state.frontlight_pct)
+                .unwrap_or(0);
+            self.state.frontlight_pct = Some(cur);
+            self.device_status.frontlight_pct = Some(cur);
+            self.pending_frontlight = Some(cur);
+        }
+        self.persist_state();
+    }
+
+    fn adjust_frontlight(&mut self, delta: i8) -> bool {
         let cur = self
             .device_status
             .frontlight_pct
             .or(self.state.frontlight_pct)
             .unwrap_or(0) as i16;
         let next = (cur + delta as i16).clamp(0, 100) as u8;
-        self.device_status.frontlight_pct = Some(next);
-        self.state.frontlight_pct = Some(next);
-        self.pending_frontlight = Some(next);
-        self.persist_state();
+        self.set_manual_frontlight(next)
     }
 
     fn cycle_frontlight(&mut self) {
@@ -2740,10 +2884,7 @@ impl App {
             .or(self.state.frontlight_pct)
             .unwrap_or(0);
         let next = STEPS.iter().copied().find(|&s| s > cur).unwrap_or(STEPS[0]);
-        self.device_status.frontlight_pct = Some(next);
-        self.state.frontlight_pct = Some(next);
-        self.pending_frontlight = Some(next);
-        self.persist_state();
+        self.set_manual_frontlight(next);
     }
 
     fn render_reader_page(&mut self) -> GrayCanvas {
@@ -3324,6 +3465,10 @@ impl App {
     }
 
     fn ensure_transfer_server(&mut self) {
+        if self.state.auto_wifi_off && self.device_status.wifi_enabled == Some(false) {
+            self.device_status.wifi_enabled = Some(true);
+            self.pending_wifi_enabled = Some(true);
+        }
         self.wifi_status = crate::transfer::probe_wifi_status();
         if self.transfer_server.is_some() {
             return;
@@ -3359,6 +3504,10 @@ impl App {
             self.persist_state();
         }
         self.last_transfer_change = 0;
+        if self.state.auto_wifi_off {
+            self.device_status.wifi_enabled = Some(false);
+            self.pending_wifi_enabled = Some(false);
+        }
     }
 
     #[allow(dead_code)]
@@ -3366,7 +3515,7 @@ impl App {
         self.chapter_cache.len()
     }
 
-    fn enter_standby(&mut self, return_to_home: bool) -> RefreshMode {
+    fn enter_standby(&mut self, return_to_home: bool, request_system_suspend: bool) -> RefreshMode {
         self.stop_transfer_server();
         if self.saved_frontlight_before_sleep.is_none() {
             let cur = self
@@ -3380,14 +3529,22 @@ impl App {
         }
         self.device_status.frontlight_pct = Some(0);
         self.pending_frontlight = Some(0);
+        self.pending_system_suspend = request_system_suspend;
         self.view = View::Standby { return_to_home };
         RefreshMode::Full
     }
 
     fn wake_from_standby(&mut self, return_to_home: bool) -> RefreshMode {
-        if let Some(prev) = self.saved_frontlight_before_sleep.take() {
-            self.device_status.frontlight_pct = Some(prev);
-            self.pending_frontlight = Some(prev);
+        self.pending_system_suspend = false;
+        if self.effective_auto_frontlight() {
+            let _ = self.saved_frontlight_before_sleep.take();
+            self.pending_auto_frontlight = Some(true);
+        } else {
+            self.pending_auto_frontlight = Some(false);
+            if let Some(prev) = self.saved_frontlight_before_sleep.take() {
+                self.device_status.frontlight_pct = Some(prev);
+                self.pending_frontlight = Some(prev);
+            }
         }
         self.view = if return_to_home {
             View::Home { selected: 0 }
@@ -3406,16 +3563,23 @@ impl App {
             return None;
         }
         let return_to_home = matches!(self.view, View::Home { .. } | View::ShelfActions { .. });
-        Some(self.enter_standby(return_to_home))
+        Some(self.enter_standby(return_to_home, true))
     }
 
     #[allow(dead_code)]
-    pub fn recommended_poll_timeout_ms(&self, idle_secs: u64) -> i32 {
+    pub fn recommended_poll_timeout_ms(&self, idle_secs: u64, has_pending_gesture: bool) -> i32 {
+        if has_pending_gesture {
+            return 100;
+        }
         match self.view {
-            View::Transfer { .. } => 200,
-            View::Standby { .. } => 1000,
-            _ if idle_secs >= 30 => 500,
-            _ => 120,
+            View::Transfer { .. } => 300,
+            View::Standby { .. } => 60_000,
+            _ if self.state.idle_standby_secs > 0 => {
+                let rem_secs = self.state.idle_standby_secs.saturating_sub(idle_secs);
+                let rem_ms = rem_secs.saturating_mul(1000).min(i32::MAX as u64) as i32;
+                rem_ms.clamp(1_000, 30_000)
+            }
+            _ => 30_000,
         }
     }
 
@@ -3823,9 +3987,11 @@ mod tests {
             Some(RefreshMode::Fast)
         );
         let fl_y = ui::MENU_CTRL_Y + 40;
-        assert_eq!(app.handle_tap(900, fl_y), Some(RefreshMode::Fast));
+        assert_eq!(app.handle_tap(704, fl_y), Some(RefreshMode::Fast));
         assert_eq!(app.device_status.frontlight_pct, Some(10));
         assert_eq!(app.take_pending_frontlight(), Some(10));
+        assert_eq!(app.state.auto_frontlight, Some(false));
+        assert_eq!(app.take_pending_auto_frontlight(), Some(false));
         assert_eq!(app.handle_tap(185, fl_y), Some(RefreshMode::Fast));
         assert_eq!(app.device_status.frontlight_pct, Some(0));
         assert_eq!(app.take_pending_frontlight(), Some(0));
@@ -4145,13 +4311,15 @@ mod tests {
         let Some(mut app) = make_test_app() else {
             return;
         };
-        assert_eq!(app.recommended_poll_timeout_ms(0), 120);
-        assert_eq!(app.recommended_poll_timeout_ms(45), 500);
+        assert_eq!(app.recommended_poll_timeout_ms(0, true), 100);
+        assert_eq!(app.recommended_poll_timeout_ms(0, false), 30_000);
+        assert_eq!(app.recommended_poll_timeout_ms(595, false), 5_000);
+        assert_eq!(app.recommended_poll_timeout_ms(600, false), 1_000);
 
         app.view = View::Transfer {
             return_to_home: false,
         };
-        assert_eq!(app.recommended_poll_timeout_ms(120), 200);
+        assert_eq!(app.recommended_poll_timeout_ms(120, false), 300);
         assert_eq!(app.enter_idle_standby(), None);
 
         app.view = View::Reader {
@@ -4159,14 +4327,117 @@ mod tests {
             menu_selected: 0,
         };
         assert_eq!(app.enter_idle_standby(), Some(RefreshMode::Full));
+        assert!(app.take_pending_system_suspend());
         assert!(matches!(
             app.view,
             View::Standby {
                 return_to_home: false
             }
         ));
-        assert_eq!(app.recommended_poll_timeout_ms(0), 1000);
+        assert_eq!(app.recommended_poll_timeout_ms(0, false), 60_000);
         assert_eq!(app.enter_idle_standby(), None);
+    }
+
+    #[test]
+    fn standby_ignores_touch_swipe_and_pagepress_and_system_tab_works() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        app.device_status.frontlight_pct = Some(50);
+        app.device_status.auto_frontlight = Some(true);
+        app.state.auto_frontlight = Some(true);
+
+        // System-initiated suspend should NOT request powerButton again.
+        assert_eq!(
+            app.handle_input(InputEvent::SystemSuspend),
+            Some(RefreshMode::Full)
+        );
+        assert!(!app.take_pending_system_suspend());
+        assert!(matches!(app.view, View::Standby { .. }));
+
+        // Accidental touch, swipe, and PagePress must NOT wake from Standby.
+        assert_eq!(app.handle_input(InputEvent::Tap { x: 500, y: 700 }), None);
+        assert_eq!(app.handle_input(InputEvent::Swipe(SwipeDir::Left)), None);
+        assert_eq!(app.handle_input(InputEvent::Swipe(SwipeDir::Up)), None);
+        assert_eq!(
+            app.handle_input(InputEvent::PagePress {
+                button: PagePressButton::Right,
+                kind: PressKind::Short,
+            }),
+            None
+        );
+        assert!(matches!(app.view, View::Standby { .. }));
+
+        // SystemResume wakes cleanly and restores auto-brightness mode.
+        assert_eq!(
+            app.handle_input(InputEvent::SystemResume),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::Reader { .. }));
+        assert_eq!(app.take_pending_auto_frontlight(), Some(true));
+
+        // Open menu -> System tab (index 3), toggle auto-brightness off via slider row right pill,
+        // tap far-left of brightness track to turn off, drag across track to set exact brightness,
+        // set idle standby to 15 min (900s), toggle auto Wi-Fi off, and tap deep sleep.
+        app.handle_command(AppCommand::ToggleMenu);
+        let (sx, sw) = ui::menu_tab_rect(3);
+        app.handle_tap(sx + sw / 2, ui::MENU_TAB_Y + 20);
+        assert_eq!(app.menu_tab, ui::MenuTab::System);
+
+        // Toggle auto frontlight off (right pill on Row 0)
+        app.handle_tap(890, ui::MENU_CTRL_Y + 40);
+        assert_eq!(app.state.auto_frontlight, Some(false));
+        assert_eq!(app.take_pending_auto_frontlight(), Some(false));
+
+        // Tap far-left of progress bar -> 0% (off)
+        app.handle_tap(ui::FL_TRACK_X + 4, ui::MENU_CTRL_Y + 40);
+        assert_eq!(app.state.frontlight_pct, Some(0));
+        assert_eq!(app.device_status.frontlight_pct, Some(0));
+
+        // Drag across progress bar -> 80% (and auto_frontlight stays false)
+        assert_eq!(
+            app.handle_input(InputEvent::Drag {
+                start_x: 240,
+                start_y: ui::MENU_CTRL_Y + 40,
+                end_x: 520,
+                end_y: ui::MENU_CTRL_Y + 42,
+            }),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.state.frontlight_pct, Some(80));
+        assert_eq!(app.device_status.frontlight_pct, Some(80));
+        assert_eq!(app.state.auto_frontlight, Some(false));
+
+        // Drag reading progress scrubber bar -> jumps cleanly inside book
+        assert_eq!(
+            app.handle_input(InputEvent::Drag {
+                start_x: ui::MENU_SCRUB_TRACK_X + 40,
+                start_y: ui::MENU_SCRUB_Y + 30,
+                end_x: ui::MENU_SCRUB_TRACK_X + ui::MENU_SCRUB_TRACK_W / 2,
+                end_y: ui::MENU_SCRUB_Y + 32,
+            }),
+            Some(RefreshMode::Full)
+        );
+
+        // Row 1 timeout: 3rd pill = 15 min (900s)
+        let seg_x = 220usize;
+        let seg_gap = 12usize;
+        let seg_w = (SCREEN_WIDTH - ui::MENU_PAD_X - seg_x - seg_gap * 4) / 5;
+        app.handle_tap(
+            seg_x + 2 * (seg_w + seg_gap) + seg_w / 2,
+            ui::MENU_CTRL_Y + ui::MENU_ROW_H + 40,
+        );
+        assert_eq!(app.state.idle_standby_secs, 900);
+
+        // Row 2 right pill: auto Wi-Fi off
+        app.handle_tap(800, ui::MENU_CTRL_Y + 2 * ui::MENU_ROW_H + 40);
+        assert!(app.state.auto_wifi_off);
+        assert_eq!(app.take_pending_wifi_enabled(), Some(false));
+
+        // Row 3 right pill: deep sleep now
+        app.handle_tap(800, ui::MENU_CTRL_Y + 3 * ui::MENU_ROW_H + 40);
+        assert!(matches!(app.view, View::Standby { .. }));
+        assert!(app.take_pending_system_suspend());
     }
 
     #[test]

@@ -172,7 +172,7 @@ fn parse_args() -> io::Result<Option<CliOptions>> {
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "unknown menu tab '{val}' (expected typography, display, controls, or stats)"
+                            "unknown menu tab '{val}' (expected typography, display, controls, system, or stats)"
                         ),
                     )
                 })?);
@@ -265,7 +265,7 @@ fn print_usage() {
            --chapter <N>           1-based chapter index\n\
            --page <N>              1-based page index\n\
            --view <name>           reader | select | menu | home | toc | fonts | highlights | files | standby | transfer\n\
-           --menu-tab <name>       typography | display | controls | stats (with --view menu)\n\
+           --menu-tab <name>       typography | display | controls | system | stats (with --view menu)\n\
            --preview-turn <style>  [sim] Render mid-transition frame (curl | slide)\n\
            --search <query>        Search current book and print matching snippets\n\
            --invert                Render inverted (white-on-black) mode\n\
@@ -478,12 +478,34 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
         return Ok(());
     }
 
-    let mut controls = hal::kindle::KindleControls;
+    let mut controls = hal::kindle::KindleControls::default();
     let mut app = build_app(&opts)?;
-    if let Some(saved_fl) = app.state.frontlight_pct {
-        let _ = controls.set_frontlight(saved_fl);
+    app.device_status = controls.sync_status();
+    match app.state.auto_frontlight {
+        Some(true) => {
+            let _ = controls.set_auto_frontlight(true);
+            app.device_status.auto_frontlight = Some(true);
+        }
+        Some(false) => {
+            let _ = controls.set_auto_frontlight(false);
+            app.device_status.auto_frontlight = Some(false);
+            if let Some(saved_fl) = app.state.frontlight_pct {
+                let _ = controls.set_frontlight(saved_fl);
+            }
+        }
+        None => {
+            if app.device_status.auto_frontlight != Some(true)
+                && let Some(saved_fl) = app.state.frontlight_pct
+            {
+                let _ = controls.set_frontlight(saved_fl);
+            }
+        }
     }
-    app.device_status = controls.status();
+    let _ = controls.set_prevent_screensaver(app.state.idle_standby_secs == 0);
+    if app.state.auto_wifi_off && !matches!(app.view, View::Transfer { .. }) {
+        let _ = transfer::set_wifi_enabled(false);
+    }
+    app.device_status = controls.sync_status();
     println!(
         "book=\"{}\" chapter=\"{}\" preset={} pages={} font=\"{}\"",
         app.book.title,
@@ -530,26 +552,95 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
 
         let mut last_frame = canvas;
         let mut last_activity = std::time::Instant::now();
+        let mut last_keepalive = std::time::Instant::now();
+        let mut prev_prevent_ss = app.state.idle_standby_secs == 0;
+        let mut was_standby = matches!(app.view, View::Standby { .. });
+        let mut prev_show_menu = matches!(
+            app.view,
+            View::Reader {
+                show_menu: true,
+                ..
+            }
+        );
+        input.set_suspended(was_standby);
+
         while !app.should_quit && !hal::kindle::stop_requested() {
             if cal != app.state.touch_calibration {
                 cal = app.state.touch_calibration;
                 input.update_calibration(cal);
             }
+            let prevent_ss = app.state.idle_standby_secs == 0;
+            if prevent_ss != prev_prevent_ss {
+                let _ = controls.set_prevent_screensaver(prevent_ss);
+                prev_prevent_ss = prevent_ss;
+            }
             display.set_partial_waveform(app.state.partial_waveform);
             haptic.set_enabled(app.state.haptic_enabled);
             let idle_secs = last_activity.elapsed().as_secs();
-            let timeout_ms = app.recommended_poll_timeout_ms(idle_secs);
+            let timeout_ms =
+                app.recommended_poll_timeout_ms(idle_secs, input.has_pending_gesture());
             if let Ok(Some(ev)) = input.poll_event(timeout_ms) {
-                last_activity = std::time::Instant::now();
+                let is_sys_suspend = matches!(ev, hal::InputEvent::SystemSuspend);
+                let is_sys_resume = matches!(ev, hal::InputEvent::SystemResume);
+                if !matches!(
+                    ev,
+                    hal::InputEvent::SystemSuspend
+                        | hal::InputEvent::LidClosed
+                        | hal::InputEvent::Quit
+                ) {
+                    last_activity = std::time::Instant::now();
+                }
                 let mode = app.handle_input(ev);
+                let now_standby = matches!(app.view, View::Standby { .. });
+                let now_show_menu = matches!(
+                    app.view,
+                    View::Reader {
+                        show_menu: true,
+                        ..
+                    }
+                );
+                let mut need_sync = !prev_show_menu && now_show_menu;
+                if was_standby && !now_standby {
+                    input.set_suspended(false);
+                    if is_sys_resume {
+                        println!("[kindle/power] resumed from suspend");
+                        std::thread::sleep(std::time::Duration::from_millis(220));
+                    }
+                    need_sync = true;
+                    last_keepalive = std::time::Instant::now();
+                } else if !now_standby
+                    && app.state.idle_standby_secs != 0
+                    && last_keepalive.elapsed() >= std::time::Duration::from_secs(45)
+                {
+                    controls.reset_idle_timer();
+                    last_keepalive = std::time::Instant::now();
+                }
+                if !was_standby && now_standby && is_sys_suspend {
+                    println!("[kindle/power] entering suspend");
+                    std::thread::sleep(std::time::Duration::from_millis(180));
+                }
+                if let Some(auto_fl) = app.take_pending_auto_frontlight() {
+                    let _ = controls.set_auto_frontlight(auto_fl);
+                    need_sync = true;
+                }
                 if let Some(pct) = app.take_pending_frontlight() {
                     let _ = controls.set_frontlight(pct);
                 }
+                if let Some(wifi_on) = app.take_pending_wifi_enabled() {
+                    let _ = transfer::set_wifi_enabled(wifi_on);
+                    need_sync = true;
+                }
                 if let Some(mode) = mode {
-                    haptic.pulse(15)?;
-                    app.device_status = controls.status();
+                    if !now_standby {
+                        haptic.pulse(15)?;
+                    }
+                    app.device_status = if need_sync {
+                        controls.sync_status()
+                    } else {
+                        controls.status()
+                    };
                     let frame = app.render();
-                    if let Some((style, dir)) = app.take_page_turn_anim() {
+                    if !now_standby && let Some((style, dir)) = app.take_page_turn_anim() {
                         let mid = canvas::compose_page_turn_frame(
                             &last_frame,
                             &frame,
@@ -564,6 +655,14 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
                     display.flush(&frame, mode)?;
                     last_frame = frame;
                 }
+                if !was_standby && now_standby {
+                    input.set_suspended(true);
+                    if app.take_pending_system_suspend() {
+                        let _ = controls.request_system_suspend();
+                    }
+                }
+                was_standby = now_standby;
+                prev_show_menu = now_show_menu;
             } else if let Some(mode) = app.poll_transfer_updates() {
                 last_activity = std::time::Instant::now();
                 display.set_partial_waveform(app.state.partial_waveform);
@@ -576,15 +675,28 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
                 && idle_secs >= app.state.idle_standby_secs
                 && let Some(mode) = app.enter_idle_standby()
             {
+                if let Some(auto_fl) = app.take_pending_auto_frontlight() {
+                    let _ = controls.set_auto_frontlight(auto_fl);
+                }
                 if let Some(pct) = app.take_pending_frontlight() {
                     let _ = controls.set_frontlight(pct);
+                }
+                if let Some(wifi_on) = app.take_pending_wifi_enabled() {
+                    let _ = transfer::set_wifi_enabled(wifi_on);
                 }
                 app.device_status = controls.status();
                 let frame = app.render();
                 display.flush(&frame, mode)?;
                 last_frame = frame;
+                input.set_suspended(true);
+                was_standby = true;
+                if app.take_pending_system_suspend() {
+                    let _ = controls.request_system_suspend();
+                }
             }
         }
+        input.set_suspended(false);
+        let _ = controls.set_prevent_screensaver(false);
         if app.handoff_voyageros {
             let frame = ui::render_handoff_launching(&mut app.font);
             let _ = display.flush(&frame, RefreshMode::Full);

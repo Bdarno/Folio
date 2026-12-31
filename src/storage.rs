@@ -303,6 +303,31 @@ impl StandbyMode {
     }
 }
 
+/// Cycle auto-standby timeout presets (seconds; `0` means never sleep automatically).
+#[allow(dead_code)]
+pub fn cycle_idle_standby_secs(cur: u64) -> u64 {
+    match cur {
+        300 => 600,
+        600 => 900,
+        900 => 1800,
+        1800 => 0,
+        _ => 300,
+    }
+}
+
+/// Human-readable Chinese label for an auto-standby timeout.
+#[allow(dead_code)]
+pub fn idle_standby_label(secs: u64) -> &'static str {
+    match secs {
+        0 => "永不",
+        300 => "5 分钟",
+        600 => "10 分钟",
+        900 => "15 分钟",
+        1800 => "30 分钟",
+        _ => "自定义",
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookProgress {
     pub chapter_index: usize,
@@ -542,6 +567,10 @@ pub struct AppState {
     pub touch_calibration: TouchCalibration,
     pub full_refresh_every: usize,
     pub frontlight_pct: Option<u8>,
+    #[serde(default)]
+    pub auto_frontlight: Option<bool>,
+    #[serde(default)]
+    pub auto_wifi_off: bool,
     pub idle_standby_secs: u64,
     pub standby_mode: StandbyMode,
     pub active_wallpaper: Option<String>,
@@ -576,6 +605,8 @@ impl Default for AppState {
             touch_calibration: TouchCalibration::default(),
             full_refresh_every: 10,
             frontlight_pct: None,
+            auto_frontlight: None,
+            auto_wifi_off: false,
             idle_standby_secs: 600,
             standby_mode: StandbyMode::Dashboard,
             active_wallpaper: None,
@@ -1093,6 +1124,8 @@ mod tests {
             },
             full_refresh_every: 8,
             frontlight_pct: Some(40),
+            auto_frontlight: Some(false),
+            auto_wifi_off: true,
             idle_standby_secs: 300,
             standby_mode: StandbyMode::Cover,
             active_wallpaper: Some("ink.png".to_string()),
@@ -1120,6 +1153,8 @@ mod tests {
         assert!(!loaded.touch_calibration.flip_x);
         assert!(loaded.touch_calibration.flip_y);
         assert_eq!(loaded.frontlight_pct, Some(40));
+        assert_eq!(loaded.auto_frontlight, Some(false));
+        assert!(loaded.auto_wifi_off);
         assert_eq!(loaded.idle_standby_secs, 300);
         assert_eq!(loaded.standby_mode, StandbyMode::Cover);
         assert_eq!(loaded.active_wallpaper.as_deref(), Some("ink.png"));

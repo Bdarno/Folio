@@ -315,23 +315,189 @@ pub const MENU_SCRUB_H: usize = 68;
 pub const MENU_SCRUB_TRACK_X: usize = 216;
 pub const MENU_SCRUB_TRACK_W: usize = 640;
 
+pub const FL_MINUS_X: usize = 136;
+pub const FL_MINUS_W: usize = 64;
+pub const FL_TRACK_X: usize = 216;
+pub const FL_TRACK_W: usize = 380;
+pub const FL_VAL_CX: f32 = 644.0;
+pub const FL_PLUS_X: usize = 690;
+pub const FL_PLUS_W: usize = 64;
+pub const FL_AUTO_X: usize = 770;
+
+pub fn frontlight_pct_from_track_x(x: usize) -> u8 {
+    let track_end = FL_TRACK_X + FL_TRACK_W;
+    if x <= FL_TRACK_X + 12 {
+        return 0;
+    }
+    if x >= track_end - 12 {
+        return 100;
+    }
+    let frac = (x.saturating_sub(FL_TRACK_X) as f32 / FL_TRACK_W as f32).clamp(0.0, 1.0);
+    let step = (frac * 20.0).round().clamp(0.0, 20.0) as u8;
+    step * 5
+}
+
+fn hit_frontlight_slider_row(x: usize, right_edge: usize) -> MenuHit {
+    if (FL_MINUS_X..FL_MINUS_X + FL_MINUS_W).contains(&x) {
+        MenuHit::Action(MenuAction::FrontlightDelta(-10))
+    } else if (FL_TRACK_X.saturating_sub(12)..=FL_TRACK_X + FL_TRACK_W + 12).contains(&x) {
+        MenuHit::Action(MenuAction::SetFrontlight(frontlight_pct_from_track_x(x)))
+    } else if (FL_PLUS_X..FL_PLUS_X + FL_PLUS_W).contains(&x) {
+        MenuHit::Action(MenuAction::FrontlightDelta(10))
+    } else if (FL_AUTO_X..=right_edge).contains(&x) {
+        MenuHit::Action(MenuAction::ToggleAutoFrontlight)
+    } else {
+        MenuHit::None
+    }
+}
+
+pub fn menu_drag_hit(start_x: usize, start_y: usize, end_x: usize, tab: MenuTab) -> MenuHit {
+    if (MENU_SCRUB_Y..MENU_SCRUB_Y + MENU_SCRUB_H).contains(&start_y)
+        && (MENU_SCRUB_TRACK_X.saturating_sub(24)..=MENU_SCRUB_TRACK_X + MENU_SCRUB_TRACK_W + 24)
+            .contains(&start_x)
+    {
+        let clamped = end_x.clamp(MENU_SCRUB_TRACK_X, MENU_SCRUB_TRACK_X + MENU_SCRUB_TRACK_W);
+        let frac = (clamped - MENU_SCRUB_TRACK_X) as f32 / MENU_SCRUB_TRACK_W as f32;
+        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u8;
+        return MenuHit::ScrubPercent(pct);
+    }
+    if matches!(tab, MenuTab::Display | MenuTab::System)
+        && (MENU_CTRL_Y..MENU_CTRL_Y + MENU_ROW_H).contains(&start_y)
+        && (FL_TRACK_X.saturating_sub(24)..=FL_TRACK_X + FL_TRACK_W + 24).contains(&start_x)
+    {
+        return MenuHit::Action(MenuAction::SetFrontlight(frontlight_pct_from_track_x(
+            end_x,
+        )));
+    }
+    MenuHit::None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_frontlight_slider_row(
+    canvas: &mut GrayCanvas,
+    y0: usize,
+    inner_w: usize,
+    pad: usize,
+    left_x: usize,
+    right_edge: usize,
+    fl_pct: u8,
+    auto_frontlight: bool,
+    font: &mut FontFace,
+) {
+    draw_text_left(
+        canvas,
+        "前光",
+        left_x as f32,
+        (y0 + 50) as f32,
+        24.0,
+        0x33,
+        1.15,
+        font,
+    );
+    draw_pill_btn(
+        canvas,
+        FL_MINUS_X,
+        y0 + 13,
+        FL_MINUS_W,
+        58,
+        "−",
+        false,
+        28.0,
+        font,
+    );
+    let track_y = y0 + 33;
+    let track_h = 18usize;
+    let clamped_pct = fl_pct.min(100);
+    canvas.draw_rect_outline(FL_TRACK_X, track_y, FL_TRACK_W, track_h, 2, 0x33);
+    // Subtle quarter tick marks so exact brightness steps are easy to eyeball.
+    for q in [25usize, 50, 75] {
+        let tx = FL_TRACK_X + (FL_TRACK_W * q) / 100;
+        canvas.fill_rect(tx, track_y + track_h + 3, 2, 6, 0x99);
+    }
+    let fill = (FL_TRACK_W.saturating_sub(4) * clamped_pct as usize) / 100;
+    if fill > 0 {
+        canvas.fill_rect(FL_TRACK_X + 2, track_y + 2, fill, track_h - 4, 0x11);
+    }
+    // Tactile draggable thumb knob.
+    let knob_w = 16usize;
+    let knob_h = 38usize;
+    let knob_center = FL_TRACK_X + (FL_TRACK_W * clamped_pct as usize) / 100;
+    let knob_x = knob_center
+        .saturating_sub(knob_w / 2)
+        .clamp(FL_TRACK_X, FL_TRACK_X + FL_TRACK_W - knob_w);
+    let knob_y = track_y + track_h / 2 - knob_h / 2;
+    canvas.fill_rect(knob_x, knob_y, knob_w, knob_h, 0x00);
+    canvas.fill_rect(knob_x + knob_w / 2 - 1, knob_y + 8, 2, knob_h - 16, 0xFF);
+
+    let fl_lbl = if clamped_pct == 0 {
+        "关闭".to_string()
+    } else {
+        format!("{clamped_pct}%")
+    };
+    draw_text_centered(
+        canvas,
+        &fl_lbl,
+        FL_VAL_CX,
+        (y0 + 50) as f32,
+        22.0,
+        0x11,
+        1.15,
+        font,
+    );
+    draw_pill_btn(
+        canvas,
+        FL_PLUS_X,
+        y0 + 13,
+        FL_PLUS_W,
+        58,
+        "+",
+        false,
+        28.0,
+        font,
+    );
+    draw_pill_btn(
+        canvas,
+        FL_AUTO_X,
+        y0 + 13,
+        right_edge - FL_AUTO_X,
+        58,
+        if auto_frontlight {
+            "自动亮度 · 开"
+        } else {
+            "自动亮度 · 关"
+        },
+        auto_frontlight,
+        22.0,
+        font,
+    );
+    canvas.draw_hline(pad, y0 + MENU_ROW_H, inner_w, 1, 0xE6);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MenuTab {
     #[default]
     Typography,
     Display,
     Controls,
+    System,
     Stats,
 }
 
 impl MenuTab {
-    pub const ALL: [Self; 4] = [Self::Typography, Self::Display, Self::Controls, Self::Stats];
+    pub const ALL: [Self; 5] = [
+        Self::Typography,
+        Self::Display,
+        Self::Controls,
+        Self::System,
+        Self::Stats,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Typography => "排版",
             Self::Display => "显示",
             Self::Controls => "交互",
+            Self::System => "系统",
             Self::Stats => "统计",
         }
     }
@@ -341,6 +507,7 @@ impl MenuTab {
             "typography" | "typo" => Some(Self::Typography),
             "display" => Some(Self::Display),
             "controls" | "control" => Some(Self::Controls),
+            "system" | "sys" => Some(Self::System),
             "stats" | "stat" => Some(Self::Stats),
             _ => None,
         }
@@ -358,6 +525,10 @@ pub enum MenuAction {
     ToggleAutoCrop,
     FrontlightDelta(i8),
     SetFrontlight(u8),
+    ToggleAutoFrontlight,
+    SetIdleStandby(u64),
+    ToggleWifi,
+    ToggleAutoWifiOff,
     ToggleInvert,
     ToggleLandscape,
     CycleFullRefresh,
@@ -402,8 +573,9 @@ pub fn menu_top_btn_rect(index: usize) -> (usize, usize) {
 
 pub fn menu_tab_rect(index: usize) -> (usize, usize) {
     let inner_w = SCREEN_WIDTH - MENU_PAD_X * 2;
-    let gap = 14usize;
-    let w = (inner_w - gap * 3) / 4;
+    let gap = 12usize;
+    let count = MenuTab::ALL.len();
+    let w = (inner_w - gap * (count - 1)) / count;
     let x = MENU_PAD_X + index * (w + gap);
     (x, w)
 }
@@ -530,19 +702,7 @@ pub fn menu_hit_at(x: usize, y: usize, tab: MenuTab, _can_jump_back: bool) -> Me
             }
             let row = (y - MENU_CTRL_Y) / MENU_ROW_H;
             match row {
-                0 => {
-                    if (156..224).contains(&x) {
-                        MenuHit::Action(MenuAction::FrontlightDelta(-10))
-                    } else if (840..=right_edge).contains(&x) {
-                        MenuHit::Action(MenuAction::FrontlightDelta(10))
-                    } else if (240..730).contains(&x) {
-                        let frac = (x - 240) as f32 / (730.0 - 240.0);
-                        let step = (frac * 10.0).round().clamp(0.0, 10.0) as u8;
-                        MenuHit::Action(MenuAction::SetFrontlight(step * 10))
-                    } else {
-                        MenuHit::None
-                    }
-                }
+                0 => hit_frontlight_slider_row(x, right_edge),
                 1 => {
                     if (220..=right_edge).contains(&x) {
                         MenuHit::Action(MenuAction::ToggleInvert)
@@ -611,6 +771,47 @@ pub fn menu_hit_at(x: usize, y: usize, tab: MenuTab, _can_jump_back: bool) -> Me
                         MenuHit::Action(MenuAction::CycleFooterMode)
                     } else if (right_col_x..=right_edge).contains(&x) {
                         MenuHit::Action(MenuAction::ToggleHaptic)
+                    } else {
+                        MenuHit::None
+                    }
+                }
+                3 => {
+                    if (left_x..left_x + half_w).contains(&x) {
+                        MenuHit::Action(MenuAction::CycleStandbyMode)
+                    } else if (right_col_x..=right_edge).contains(&x) {
+                        MenuHit::Action(MenuAction::OpenStandby)
+                    } else {
+                        MenuHit::None
+                    }
+                }
+                _ => MenuHit::None,
+            }
+        }
+        MenuTab::System => {
+            if !(MENU_CTRL_Y..MENU_CTRL_Y + 4 * MENU_ROW_H).contains(&y) {
+                return MenuHit::None;
+            }
+            let row = (y - MENU_CTRL_Y) / MENU_ROW_H;
+            match row {
+                0 => hit_frontlight_slider_row(x, right_edge),
+                1 => {
+                    let seg_x = 220usize;
+                    let seg_gap = 12usize;
+                    let seg_w = (right_edge - seg_x - seg_gap * 4) / 5;
+                    let secs: [u64; 5] = [300, 600, 900, 1800, 0];
+                    for (i, s) in secs.into_iter().enumerate() {
+                        let bx = seg_x + i * (seg_w + seg_gap);
+                        if (bx..bx + seg_w).contains(&x) {
+                            return MenuHit::Action(MenuAction::SetIdleStandby(s));
+                        }
+                    }
+                    MenuHit::None
+                }
+                2 => {
+                    if (left_x..left_x + half_w).contains(&x) {
+                        MenuHit::Action(MenuAction::ToggleWifi)
+                    } else if (right_col_x..=right_edge).contains(&x) {
+                        MenuHit::Action(MenuAction::ToggleAutoWifiOff)
                     } else {
                         MenuHit::None
                     }
@@ -2056,6 +2257,10 @@ pub struct MenuOverlay<'a> {
     pub haptic_enabled: bool,
     pub footer_mode_label: &'static str,
     pub standby_mode_label: &'a str,
+    pub auto_frontlight: bool,
+    pub idle_standby_secs: u64,
+    pub auto_wifi_off: bool,
+    pub wifi_enabled: Option<bool>,
     pub device_status: DeviceStatus,
     pub today_mins: u32,
     pub today_pages: u32,
@@ -2401,54 +2606,19 @@ pub fn render_reader_menu_overlay(
             );
         }
         MenuTab::Display => {
-            // Row 0: Frontlight slider
-            let y0 = menu_row_y(0);
-            draw_text_left(
-                canvas,
-                "前光",
-                left_x as f32,
-                (y0 + 50) as f32,
-                24.0,
-                0x33,
-                1.15,
-                font,
-            );
-            draw_pill_btn(canvas, 156, y0 + 13, 68, 58, "−", false, 28.0, font);
-            let bar_x = 240usize;
-            let bar_w = 490usize;
+            // Row 0: Interactive frontlight progress bar + Auto-brightness toggle
             let fl_pct = menu.device_status.frontlight_pct.unwrap_or(0).min(100);
-            canvas.draw_rect_outline(bar_x, y0 + 34, bar_w, 16, 1, 0x66);
-            let fill = (bar_w.saturating_sub(2) * fl_pct as usize) / 100;
-            if fill > 0 {
-                canvas.fill_rect(bar_x + 1, y0 + 35, fill, 14, 0x11);
-            }
-            let fl_lbl = if fl_pct == 0 {
-                "关闭".to_string()
-            } else {
-                format!("{fl_pct}%")
-            };
-            draw_text_centered(
+            draw_frontlight_slider_row(
                 canvas,
-                &fl_lbl,
-                785.0,
-                (y0 + 50) as f32,
-                23.0,
-                0x11,
-                1.15,
+                menu_row_y(0),
+                inner_w,
+                pad,
+                left_x,
+                right_edge,
+                fl_pct,
+                menu.auto_frontlight,
                 font,
             );
-            draw_pill_btn(
-                canvas,
-                840,
-                y0 + 13,
-                right_edge - 840,
-                58,
-                "+",
-                false,
-                28.0,
-                font,
-            );
-            canvas.draw_hline(pad, y0 + MENU_ROW_H, inner_w, 1, 0xE6);
 
             // Row 1: Day/Night segmented toggle
             let y1 = menu_row_y(1);
@@ -2693,7 +2863,120 @@ pub fn render_reader_menu_overlay(
                 y3 + 13,
                 half_w,
                 58,
-                "立即进入休眠看板",
+                "立即深度休眠",
+                true,
+                23.0,
+                font,
+            );
+        }
+        MenuTab::System => {
+            // Row 0: Interactive frontlight progress bar + Auto-brightness toggle
+            let fl_pct = menu.device_status.frontlight_pct.unwrap_or(0).min(100);
+            draw_frontlight_slider_row(
+                canvas,
+                menu_row_y(0),
+                inner_w,
+                pad,
+                left_x,
+                right_edge,
+                fl_pct,
+                menu.auto_frontlight,
+                font,
+            );
+
+            // Row 1: Auto-sleep timeout segmented selector
+            let y1 = menu_row_y(1);
+            draw_text_left(
+                canvas,
+                "自动休眠",
+                left_x as f32,
+                (y1 + 50) as f32,
+                24.0,
+                0x33,
+                1.15,
+                font,
+            );
+            let seg_x = 220usize;
+            let seg_gap = 12usize;
+            let seg_w = (right_edge - seg_x - seg_gap * 4) / 5;
+            let timeouts: [(u64, &str); 5] = [
+                (300, "5分"),
+                (600, "10分"),
+                (900, "15分"),
+                (1800, "30分"),
+                (0, "永不"),
+            ];
+            for (i, (secs, label)) in timeouts.into_iter().enumerate() {
+                let bx = seg_x + i * (seg_w + seg_gap);
+                draw_pill_btn(
+                    canvas,
+                    bx,
+                    y1 + 13,
+                    seg_w,
+                    58,
+                    label,
+                    menu.idle_standby_secs == secs,
+                    22.0,
+                    font,
+                );
+            }
+            canvas.draw_hline(pad, y1 + MENU_ROW_H, inner_w, 1, 0xE6);
+
+            // Row 2: Wi-Fi toggle + Auto Wi-Fi off while reading
+            let y2 = menu_row_y(2);
+            let wifi_lbl = match menu.wifi_enabled {
+                Some(true) => "Wi-Fi · 已开",
+                Some(false) => "Wi-Fi · 已关",
+                None => "Wi-Fi · 未知",
+            };
+            draw_pill_btn(
+                canvas,
+                left_x,
+                y2 + 13,
+                half_w,
+                58,
+                wifi_lbl,
+                menu.wifi_enabled == Some(true),
+                23.0,
+                font,
+            );
+            draw_pill_btn(
+                canvas,
+                right_col_x,
+                y2 + 13,
+                half_w,
+                58,
+                if menu.auto_wifi_off {
+                    "阅读自动关 Wi-Fi · 开"
+                } else {
+                    "阅读自动关 Wi-Fi · 关"
+                },
+                menu.auto_wifi_off,
+                22.0,
+                font,
+            );
+            canvas.draw_hline(pad, y2 + MENU_ROW_H, inner_w, 1, 0xE6);
+
+            // Row 3: Standby screen style + Deep sleep now
+            let y3 = menu_row_y(3);
+            draw_pill_btn(
+                canvas,
+                left_x,
+                y3 + 13,
+                half_w,
+                58,
+                &format!("休眠画面 · {}", menu.standby_mode_label),
+                false,
+                23.0,
+                font,
+            );
+            draw_pill_btn(
+                canvas,
+                right_col_x,
+                y3 + 13,
+                half_w,
+                58,
+                "立即深度休眠",
                 true,
                 23.0,
                 font,
