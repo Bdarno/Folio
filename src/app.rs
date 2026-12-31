@@ -17,10 +17,7 @@ use crate::font::{FontEntry, FontFace, discover_available_fonts};
 use crate::hal::kindle::PageTurnPolicy;
 use crate::hal::{DeviceStatus, InputEvent, PagePressButton, PressKind, RefreshMode, SwipeDir};
 use crate::layout::{self, LayoutConfig, Page, TypographyPreset};
-use crate::screensaver::{
-    StandbyCard, render_book_cover_screensaver, render_image_screensaver_over,
-    render_standby_dashboard,
-};
+use crate::screensaver::{StandbyCard, render_image_screensaver_over};
 use crate::storage::{
     AppState, FooterMode, ShelfBook, StandbyMode, book_progress_pct, default_readonly_book_dirs,
     default_shared_wallpaper_dirs, discover_wallpapers_with_shared,
@@ -29,10 +26,9 @@ use crate::storage::{
 use crate::transfer::{DEFAULT_TRANSFER_PORT, TransferServer};
 use crate::ui::{
     self, HIGHLIGHT_CARD_H, HIGHLIGHT_CARD_Y, HIGHLIGHT_DEL_X, HIGHLIGHTS_PER_PAGE, HOME_CARD_H,
-    HOME_CARD_Y, HOME_HIGHLIGHTS_CHIP_X, HOME_MARGIN_X, HOME_SHELF_NEXT_X, HOME_SHELF_PAGE_SIZE,
-    HOME_SHELF_PREV_X, HOME_SHELF_ROW_H, HOME_SHELF_ROW_Y, HOME_SHELF_TOP, HomeContext,
-    HomeShelfRow, MenuOverlay, TOC_MAX_ROWS, TOC_ROW_H, TOC_ROW_Y, TOC_SCRUB_H, TOC_SCRUB_STOPS,
-    TOC_SCRUB_Y, TRANSFER_FOOTER_Y, TransferContext,
+    HOME_CARD_Y, HOME_MARGIN_X, HOME_SHELF_NEXT_X, HOME_SHELF_PAGE_SIZE, HOME_SHELF_PREV_X,
+    HOME_SHELF_ROW_H, HOME_SHELF_ROW_Y, HOME_SHELF_TOP, HomeContext, HomeShelfRow, MenuOverlay,
+    TOC_MAX_ROWS, TOC_SCRUB_H, TOC_SCRUB_STOPS, TOC_SCRUB_Y, TRANSFER_FOOTER_Y, TransferContext,
 };
 
 #[allow(dead_code)]
@@ -83,6 +79,13 @@ pub enum View {
     TocJump {
         digits: String,
     },
+    Search {
+        query: String,
+        keywords: Vec<String>,
+        hits: Vec<crate::book::SearchHit>,
+        selected: usize,
+        keyboard_open: bool,
+    },
     FontPicker {
         selected: usize,
     },
@@ -111,6 +114,33 @@ pub enum View {
     ConfirmHandoff {
         return_to_home: bool,
         script_path: Option<String>,
+    },
+    Wifi {
+        networks: Vec<crate::transfer::WifiNetwork>,
+        selected: usize,
+        password_target: Option<String>,
+        password: String,
+        show_password: bool,
+        shift: bool,
+        symbols: bool,
+        status_msg: Option<String>,
+        return_to_menu: bool,
+    },
+    SystemTools {
+        confirm_reboot: bool,
+        status_msg: Option<String>,
+        cache_files: usize,
+        cache_bytes: u64,
+        free_mb: Option<u64>,
+        return_to_menu: bool,
+    },
+    ImageZoom {
+        block_index: usize,
+        rotated: bool,
+    },
+    ShelfSearch {
+        query: String,
+        selected: usize,
     },
 }
 
@@ -153,9 +183,15 @@ pub enum AppCommand {
     CycleFullRefresh,
     ToggleLeftHanded,
     ToggleLandscape,
+    ToggleComicSplitSpreads,
+    ToggleMangaRtl,
+    ToggleFooterTapCycles,
+    ToggleTocHideAux,
     OpenTocJump,
+    OpenSearch,
     KeypadInput(ui::KeypadKey),
     LookupSelected,
+    SearchSelected,
     AdjustFrontlight(i8),
     CycleFrontlight,
     AdjustInk(f32),
@@ -169,11 +205,28 @@ pub enum AppCommand {
     CycleStandbyMode,
     OpenTransfer,
     ToggleWifi,
+    OpenWifi,
+    OpenSystemTools,
+    ToggleEcoMode,
+    ToggleLanguage,
+    TogglePagePressLock,
+    CyclePagePressSensitivity,
+    CycleHapticStrength,
+    AdjustTimezone(i32),
+    ClearBookCache,
+    RequestReboot,
+    ConfirmReboot,
     RefreshTransferNet,
     OpenVoyagerOs,
     DeleteSelected,
     ResetSelected,
     CycleShelfSort,
+    ToggleShelfView,
+    CycleShelfFilter,
+    CycleShelfFolder,
+    OpenShelfSearch,
+    ToggleBookFinished,
+    ToggleHighlightsScope,
     JumpPercent(u8),
     ShelfPageNext,
     ShelfPagePrev,
@@ -217,6 +270,7 @@ pub struct App {
     pub standby_card: Option<StandbyCard>,
     pub device_status: DeviceStatus,
     cover_thumb: Option<(usize, usize, Vec<u8>)>,
+    shelf_thumbs: HashMap<String, Option<(usize, usize, Vec<u8>)>>,
     turn_policy: PageTurnPolicy,
     transfer_server: Option<TransferServer>,
     transfer_error: Option<String>,
@@ -226,11 +280,18 @@ pub struct App {
     pending_auto_frontlight: Option<bool>,
     pending_system_suspend: bool,
     pending_wifi_enabled: Option<bool>,
+    pending_haptic_strength: Option<crate::storage::HapticStrength>,
+    pending_pagepress_locked: Option<bool>,
+    pending_pagepress_sensitivity: Option<crate::storage::PagePressSensitivity>,
+    pending_reboot: bool,
     saved_frontlight_before_sleep: Option<u8>,
     jump_history: Vec<(usize, usize)>,
+    toc_collapsed: std::collections::HashSet<usize>,
     last_page_turn_at: std::time::Instant,
     menu_tab: ui::MenuTab,
     highlights_tab: ui::HighlightsTab,
+    select_sentence: Option<usize>,
+    shelf_folder: Option<String>,
     hud_toast: Option<(String, Option<u8>)>,
     pending_turn_anim: Option<PageTurnDirection>,
     last_turn_anim_at: Option<std::time::Instant>,
@@ -279,6 +340,7 @@ impl App {
         let safe_page = page_index.min(pages.len().saturating_sub(1));
         let full_every = state.full_refresh_every;
         let cover_thumb = build_cover_thumb(&book);
+        crate::storage::set_tz_offset_mins(state.tz_offset_mins);
 
         let mut app = Self {
             state,
@@ -303,6 +365,7 @@ impl App {
             standby_card: None,
             device_status: DeviceStatus::default(),
             cover_thumb,
+            shelf_thumbs: HashMap::new(),
             turn_policy: PageTurnPolicy::new(full_every),
             transfer_server: None,
             transfer_error: None,
@@ -312,11 +375,18 @@ impl App {
             pending_auto_frontlight: None,
             pending_system_suspend: false,
             pending_wifi_enabled: None,
+            pending_haptic_strength: None,
+            pending_pagepress_locked: None,
+            pending_pagepress_sensitivity: None,
+            pending_reboot: false,
             saved_frontlight_before_sleep: None,
             jump_history: Vec::new(),
+            toc_collapsed: std::collections::HashSet::new(),
             last_page_turn_at: std::time::Instant::now(),
             menu_tab: ui::MenuTab::Typography,
             highlights_tab: ui::HighlightsTab::Highlights,
+            select_sentence: None,
+            shelf_folder: None,
             hud_toast: None,
             pending_turn_anim: None,
             last_turn_anim_at: None,
@@ -326,7 +396,102 @@ impl App {
         if matches!(app.view, View::Transfer { .. }) {
             app.ensure_transfer_server();
         }
+        app.init_toc_collapse_defaults();
         app
+    }
+
+    fn init_toc_collapse_defaults(&mut self) {
+        self.toc_collapsed.clear();
+        if !self.book.has_toc_hierarchy() || self.book.chapters.len() <= TOC_MAX_ROWS {
+            return;
+        }
+        let sections = self.book.toc_section_indices();
+        for sec in sections {
+            if !self.book.toc_section_contains(sec, self.chapter_index) {
+                self.toc_collapsed.insert(sec);
+            }
+        }
+    }
+
+    fn visible_toc_rows(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.book.chapters.len());
+        let mut collapsed_depth: Option<u8> = None;
+        let hide_aux = self.state.toc_hide_aux;
+        for (idx, ch) in self.book.chapters.iter().enumerate() {
+            if let Some(d) = collapsed_depth {
+                if ch.toc_level > d {
+                    continue;
+                }
+                collapsed_depth = None;
+            }
+            let is_section = self.book.toc_child_count(idx) > 0;
+            if hide_aux
+                && !is_section
+                && idx != self.chapter_index
+                && crate::book::is_auxiliary_matter_title(&ch.title)
+            {
+                continue;
+            }
+            out.push(idx);
+            if is_section && self.toc_collapsed.contains(&idx) {
+                collapsed_depth = Some(ch.toc_level);
+            }
+        }
+        out
+    }
+
+    fn open_search_view(&mut self) {
+        let keywords = self.book.extract_search_keywords(8);
+        self.view = View::Search {
+            query: String::new(),
+            keywords,
+            hits: Vec::new(),
+            selected: 0,
+            keyboard_open: true,
+        };
+    }
+
+    fn visible_index_for_chapter(&self, ch_idx: usize) -> usize {
+        let visible = self.visible_toc_rows();
+        if let Some(pos) = visible.iter().position(|&c| c == ch_idx) {
+            return pos;
+        }
+        if let Some(parent) = self.book.toc_parent_of(ch_idx)
+            && let Some(pos) = visible.iter().position(|&c| c == parent)
+        {
+            return pos;
+        }
+        0
+    }
+
+    fn open_toc_view(&mut self) {
+        self.init_toc_collapse_defaults();
+        let selected = self.visible_index_for_chapter(self.chapter_index);
+        self.view = View::Toc { selected };
+    }
+
+    fn toggle_toc_section(&mut self, section_ch_idx: usize) -> usize {
+        if !self.toc_collapsed.remove(&section_ch_idx) {
+            self.toc_collapsed.insert(section_ch_idx);
+        }
+        self.visible_index_for_chapter(section_ch_idx)
+    }
+
+    fn toggle_all_toc_sections(&mut self, selected_vis: usize) -> usize {
+        let visible = self.visible_toc_rows();
+        let anchor_ch = visible
+            .get(selected_vis)
+            .copied()
+            .unwrap_or(self.chapter_index);
+        let sections = self.book.toc_section_indices();
+        let any_expanded = sections.iter().any(|s| !self.toc_collapsed.contains(s));
+        self.toc_collapsed.clear();
+        if any_expanded {
+            for s in sections {
+                self.toc_collapsed.insert(s);
+            }
+        }
+        self.visible_index_for_chapter(anchor_ch)
     }
 
     pub fn set_menu_tab(&mut self, tab: ui::MenuTab) {
@@ -405,10 +570,21 @@ impl App {
                     let delta = if up { 10 } else { -10 };
                     let switched_from_auto = self.adjust_frontlight(delta);
                     let pct = self.device_status.frontlight_pct.unwrap_or(0);
-                    let msg = if switched_from_auto {
-                        format!("前光 {pct}% · 手动")
-                    } else {
-                        format!("前光 {pct}%")
+                    let msg = match self.state.ui_lang {
+                        crate::storage::UiLang::Zh => {
+                            if switched_from_auto {
+                                format!("前光 {pct}% · 手动")
+                            } else {
+                                format!("前光 {pct}%")
+                            }
+                        }
+                        crate::storage::UiLang::En => {
+                            if switched_from_auto {
+                                format!("Frontlight {pct}% · Manual")
+                            } else {
+                                format!("Frontlight {pct}%")
+                            }
+                        }
                     };
                     self.hud_toast = Some((msg, Some(pct)));
                     Some(RefreshMode::Fast)
@@ -458,8 +634,8 @@ impl App {
                 }
             }
             InputEvent::PagePress { button, kind } => {
-                // Never wake from Standby on accidental bezel PagePress brush.
-                if matches!(self.view, View::Standby { .. }) {
+                // Never wake from Standby or turn pages when PagePress lock is active.
+                if matches!(self.view, View::Standby { .. }) || self.state.pagepress_locked {
                     return None;
                 }
                 let forward = (button == PagePressButton::Right) != self.state.left_handed;
@@ -480,7 +656,7 @@ impl App {
     fn page_list_view(&mut self, forward: bool) -> Option<RefreshMode> {
         match self.view {
             View::Toc { selected } => {
-                let total = self.book.chapters.len();
+                let total = self.visible_toc_rows().len();
                 let cur_page_start = (selected / TOC_MAX_ROWS) * TOC_MAX_ROWS;
                 if forward {
                     if cur_page_start + TOC_MAX_ROWS < total {
@@ -495,6 +671,39 @@ impl App {
                     self.view = View::Toc {
                         selected: cur_page_start - TOC_MAX_ROWS,
                     };
+                    Some(RefreshMode::Fast)
+                } else {
+                    None
+                }
+            }
+            View::Search {
+                ref hits,
+                selected,
+                keyboard_open,
+                ..
+            } => {
+                let total = hits.len();
+                let per_page = ui::search_results_per_page(keyboard_open);
+                let cur_page_start = (selected / per_page) * per_page;
+                if forward {
+                    if cur_page_start + per_page < total {
+                        if let View::Search {
+                            ref mut selected, ..
+                        } = self.view
+                        {
+                            *selected = cur_page_start + per_page;
+                        }
+                        Some(RefreshMode::Fast)
+                    } else {
+                        None
+                    }
+                } else if cur_page_start > 0 {
+                    if let View::Search {
+                        ref mut selected, ..
+                    } = self.view
+                    {
+                        *selected = cur_page_start - per_page;
+                    }
                     Some(RefreshMode::Fast)
                 } else {
                     None
@@ -589,18 +798,26 @@ impl App {
         match logical_dir {
             SwipeDir::Left => match self.view {
                 View::Toc { .. }
+                | View::Search { .. }
                 | View::FontPicker { .. }
                 | View::Highlights { .. }
                 | View::Files { .. } => self.page_list_view(true),
                 View::Home { .. } if self.home_total_pages() > 1 => self.page_list_view(true),
+                View::Reader {
+                    show_menu: false, ..
+                } if self.state.manga_rtl => self.handle_command(AppCommand::PagePrev),
                 _ => self.handle_command(AppCommand::PageNext),
             },
             SwipeDir::Right => match self.view {
                 View::Toc { .. }
+                | View::Search { .. }
                 | View::FontPicker { .. }
                 | View::Highlights { .. }
                 | View::Files { .. } => self.page_list_view(false),
                 View::Home { .. } if self.home_total_pages() > 1 => self.page_list_view(false),
+                View::Reader {
+                    show_menu: false, ..
+                } if self.state.manga_rtl => self.handle_command(AppCommand::PageNext),
                 _ => self.handle_command(AppCommand::PagePrev),
             },
             SwipeDir::Up | SwipeDir::Down
@@ -616,6 +833,7 @@ impl App {
                     show_menu: false, ..
                 } => self.handle_command(AppCommand::ToggleMenu),
                 View::Toc { .. }
+                | View::Search { .. }
                 | View::FontPicker { .. }
                 | View::Highlights { .. }
                 | View::Files { .. }
@@ -634,6 +852,7 @@ impl App {
                     show_menu: false, ..
                 } => self.handle_command(AppCommand::OpenHome),
                 View::Toc { .. }
+                | View::Search { .. }
                 | View::FontPicker { .. }
                 | View::Highlights { .. }
                 | View::Files { .. }
@@ -660,6 +879,95 @@ impl App {
 
     pub fn take_pending_wifi_enabled(&mut self) -> Option<bool> {
         self.pending_wifi_enabled.take()
+    }
+
+    pub fn take_pending_haptic_strength(&mut self) -> Option<crate::storage::HapticStrength> {
+        self.pending_haptic_strength.take()
+    }
+
+    pub fn take_pending_pagepress_locked(&mut self) -> Option<bool> {
+        self.pending_pagepress_locked.take()
+    }
+
+    pub fn take_pending_pagepress_sensitivity(
+        &mut self,
+    ) -> Option<crate::storage::PagePressSensitivity> {
+        self.pending_pagepress_sensitivity.take()
+    }
+
+    pub fn take_pending_reboot(&mut self) -> bool {
+        let pending = self.pending_reboot;
+        self.pending_reboot = false;
+        pending
+    }
+
+    fn open_wifi_view(&mut self, return_to_menu: bool) {
+        self.wifi_status = crate::transfer::probe_wifi_status();
+        let networks = crate::transfer::scan_wifi_networks();
+        self.view = View::Wifi {
+            networks,
+            selected: 0,
+            password_target: None,
+            password: String::new(),
+            show_password: false,
+            shift: false,
+            symbols: false,
+            status_msg: None,
+            return_to_menu,
+        };
+    }
+
+    fn open_system_tools_view(&mut self, return_to_menu: bool) {
+        self.wifi_status = crate::transfer::probe_wifi_status();
+        let (cache_files, cache_bytes) = crate::storage::cache_dir_stats(&self.base_dir);
+        let free_mb = crate::storage::storage_free_mb(&self.base_dir);
+        self.view = View::SystemTools {
+            confirm_reboot: false,
+            status_msg: None,
+            cache_files,
+            cache_bytes,
+            free_mb,
+            return_to_menu,
+        };
+    }
+
+    fn toggle_eco_mode(&mut self) {
+        if !self.state.eco_mode {
+            self.state.eco_prev_standby = Some(self.state.idle_standby_secs);
+            self.state.eco_prev_auto_wifi = Some(self.state.auto_wifi_off);
+            let cur_fl = self
+                .device_status
+                .frontlight_pct
+                .or(self.state.frontlight_pct);
+            self.state.eco_prev_frontlight = cur_fl;
+            self.state.eco_mode = true;
+            self.state.auto_wifi_off = true;
+            self.state.idle_standby_secs = 300;
+            self.device_status.wifi_enabled = Some(false);
+            self.pending_wifi_enabled = Some(false);
+            if cur_fl.is_some_and(|pct| pct > 25) {
+                self.state.auto_frontlight = Some(false);
+                self.pending_auto_frontlight = Some(false);
+                self.device_status.auto_frontlight = Some(false);
+                self.state.frontlight_pct = Some(20);
+                self.device_status.frontlight_pct = Some(20);
+                self.pending_frontlight = Some(20);
+            }
+        } else {
+            self.state.eco_mode = false;
+            if let Some(prev_s) = self.state.eco_prev_standby.take() {
+                self.state.idle_standby_secs = prev_s;
+            }
+            if let Some(prev_w) = self.state.eco_prev_auto_wifi.take() {
+                self.state.auto_wifi_off = prev_w;
+            }
+            if let Some(prev_fl) = self.state.eco_prev_frontlight.take() {
+                self.state.frontlight_pct = Some(prev_fl);
+                self.device_status.frontlight_pct = Some(prev_fl);
+                self.pending_frontlight = Some(prev_fl);
+            }
+        }
+        self.persist_state();
     }
 
     pub fn effective_auto_frontlight(&self) -> bool {
@@ -731,9 +1039,16 @@ impl App {
                     self.handle_command(AppCommand::SetIdleStandby(secs))
                 }
                 MenuAction::ToggleWifi => self.handle_command(AppCommand::ToggleWifi),
+                MenuAction::OpenWifi => self.handle_command(AppCommand::OpenWifi),
+                MenuAction::ToggleEcoMode => self.handle_command(AppCommand::ToggleEcoMode),
+                MenuAction::ToggleLanguage => self.handle_command(AppCommand::ToggleLanguage),
+                MenuAction::OpenSystemTools => self.handle_command(AppCommand::OpenSystemTools),
                 MenuAction::ToggleAutoWifiOff => self.handle_command(AppCommand::ToggleAutoWifiOff),
                 MenuAction::ToggleInvert => self.handle_command(AppCommand::ToggleInvert),
                 MenuAction::ToggleLandscape => self.handle_command(AppCommand::ToggleLandscape),
+                MenuAction::ToggleComicSplitSpreads => {
+                    self.handle_command(AppCommand::ToggleComicSplitSpreads)
+                }
                 MenuAction::CycleFullRefresh => self.handle_command(AppCommand::CycleFullRefresh),
                 MenuAction::CycleWaveform => self.handle_command(AppCommand::CycleWaveform),
                 MenuAction::CyclePageTurnAnim => self.handle_command(AppCommand::CyclePageTurnAnim),
@@ -744,6 +1059,10 @@ impl App {
                 }
                 MenuAction::ToggleHaptic => self.handle_command(AppCommand::ToggleHaptic),
                 MenuAction::CycleFooterMode => self.handle_command(AppCommand::CycleFooterMode),
+                MenuAction::ToggleFooterTapCycles => {
+                    self.handle_command(AppCommand::ToggleFooterTapCycles)
+                }
+                MenuAction::ToggleMangaRtl => self.handle_command(AppCommand::ToggleMangaRtl),
                 MenuAction::CycleStandbyMode => self.handle_command(AppCommand::CycleStandbyMode),
                 MenuAction::OpenStandby => self.handle_command(AppCommand::OpenStandby),
                 MenuAction::OpenTransfer => self.handle_command(AppCommand::OpenTransfer),
@@ -770,15 +1089,38 @@ impl App {
                     (x, y, SCREEN_WIDTH, SCREEN_HEIGHT)
                 };
                 let select_y = lh.saturating_sub(117);
+                let pill_r = ui::select_sentence_pill_rect(lw, lh);
+                if ui::rect_contains(pill_r, lx, ly)
+                    && let View::SelectParagraph { selected } = self.view
+                    && let Some(region) = self.pages[self.page_index].paragraphs.get(selected)
+                    && let Some(text) = self.book.chapters[self.chapter_index]
+                        .blocks
+                        .get(region.block_index)
+                        .and_then(|b| b.plain_text())
+                {
+                    let sents = layout::split_sentences(&text);
+                    if sents.len() > 1 {
+                        self.select_sentence = match self.select_sentence {
+                            None => Some(0),
+                            Some(i) if i + 1 < sents.len() => Some(i + 1),
+                            Some(_) => None,
+                        };
+                        return Some(RefreshMode::Fast);
+                    }
+                    return None;
+                }
                 if ly >= select_y {
-                    if lx <= HOME_MARGIN_X + ui::SELECT_DICT_BTN_W {
+                    let rects = ui::select_bar_rects(lw);
+                    if (rects[0].0..rects[0].0 + rects[0].1).contains(&lx) {
                         return self.handle_command(AppCommand::Back);
                     }
-                    let dict_x = HOME_MARGIN_X + ui::SELECT_DICT_BTN_W + 14;
-                    if (dict_x..dict_x + ui::SELECT_DICT_BTN_W).contains(&lx) {
+                    if (rects[1].0..rects[1].0 + rects[1].1).contains(&lx) {
                         return self.handle_command(AppCommand::LookupSelected);
                     }
-                    if lx >= lw.saturating_sub(HOME_MARGIN_X + ui::SELECT_BUTTON_W) {
+                    if (rects[2].0..rects[2].0 + rects[2].1).contains(&lx) {
+                        return self.handle_command(AppCommand::SearchSelected);
+                    }
+                    if (rects[3].0..rects[3].0 + rects[3].1).contains(&lx) {
                         return self.handle_command(AppCommand::Confirm);
                     }
                     return None;
@@ -787,6 +1129,7 @@ impl App {
                     .paragraphs
                     .iter()
                     .position(|region| (region.top..region.bottom).contains(&ly))?;
+                self.select_sentence = None;
                 self.view = View::SelectParagraph { selected };
                 Some(RefreshMode::Fast)
             }
@@ -811,6 +1154,384 @@ impl App {
                     ui::HandoffButton::Confirm => self.handle_command(AppCommand::Confirm),
                 }
             }
+            View::Wifi {
+                ref networks,
+                selected,
+                ref password_target,
+                ref password,
+                show_password,
+                shift,
+                symbols,
+                return_to_menu,
+                ..
+            } => {
+                let lang = self.state.ui_lang;
+                if let Some(top_act) = ui::wifi_top_at(x, y) {
+                    return match top_act {
+                        ui::WifiTopAction::ToggleRadio => {
+                            let cur = self
+                                .device_status
+                                .wifi_enabled
+                                .unwrap_or(self.wifi_status.connected);
+                            let next = !cur;
+                            self.device_status.wifi_enabled = Some(next);
+                            self.pending_wifi_enabled = Some(next);
+                            self.wifi_status.enabled = Some(next);
+                            if !next {
+                                self.wifi_status.connected = false;
+                                self.wifi_status.ssid = None;
+                                self.wifi_status.ip = None;
+                            }
+                            if let View::Wifi {
+                                ref mut status_msg, ..
+                            } = self.view
+                            {
+                                *status_msg = Some(
+                                    crate::storage::tr(
+                                        lang,
+                                        if next {
+                                            "正在开启 Wi-Fi…"
+                                        } else {
+                                            "已关闭 Wi-Fi"
+                                        },
+                                        if next {
+                                            "Enabling Wi-Fi…"
+                                        } else {
+                                            "Wi-Fi disabled"
+                                        },
+                                    )
+                                    .to_string(),
+                                );
+                            }
+                            Some(RefreshMode::Fast)
+                        }
+                        ui::WifiTopAction::Scan => {
+                            let found = crate::transfer::scan_wifi_networks();
+                            self.wifi_status = crate::transfer::probe_wifi_status();
+                            let msg = if found.is_empty() {
+                                crate::storage::tr(
+                                    lang,
+                                    "扫描完成，未发现可用网络",
+                                    "Scan complete: no networks found",
+                                )
+                                .to_string()
+                            } else {
+                                match lang {
+                                    crate::storage::UiLang::Zh => {
+                                        format!("已发现 {} 个网络", found.len())
+                                    }
+                                    crate::storage::UiLang::En => {
+                                        format!("Found {} networks", found.len())
+                                    }
+                                }
+                            };
+                            if let View::Wifi {
+                                ref mut networks,
+                                ref mut selected,
+                                ref mut status_msg,
+                                ref mut password_target,
+                                ..
+                            } = self.view
+                            {
+                                *networks = found;
+                                *selected = 0;
+                                *password_target = None;
+                                *status_msg = Some(msg);
+                            }
+                            Some(RefreshMode::Fast)
+                        }
+                        ui::WifiTopAction::ToggleAutoOff => {
+                            self.state.auto_wifi_off = !self.state.auto_wifi_off;
+                            self.persist_state();
+                            Some(RefreshMode::Fast)
+                        }
+                    };
+                }
+                if y >= TRANSFER_FOOTER_Y {
+                    let total_pages = if password_target.is_some() {
+                        1
+                    } else {
+                        networks.len().max(1).div_ceil(ui::WIFI_PER_PAGE)
+                    };
+                    if let Some(foot) = ui::toc_footer_at(x, y, total_pages) {
+                        return match foot {
+                            ui::TocFooterAction::Back => {
+                                if password_target.is_some() {
+                                    if let View::Wifi {
+                                        ref mut password_target,
+                                        ref mut password,
+                                        ref mut status_msg,
+                                        ..
+                                    } = self.view
+                                    {
+                                        *password_target = None;
+                                        password.clear();
+                                        *status_msg = None;
+                                    }
+                                    Some(RefreshMode::Fast)
+                                } else {
+                                    self.handle_command(AppCommand::Back)
+                                }
+                            }
+                            ui::TocFooterAction::NextPage if !networks.is_empty() => {
+                                let next = (selected + ui::WIFI_PER_PAGE).min(networks.len() - 1);
+                                if let View::Wifi {
+                                    ref mut selected, ..
+                                } = self.view
+                                {
+                                    *selected = next;
+                                }
+                                Some(RefreshMode::Fast)
+                            }
+                            ui::TocFooterAction::PrevPage if !networks.is_empty() => {
+                                if let View::Wifi {
+                                    ref mut selected, ..
+                                } = self.view
+                                {
+                                    *selected = selected.saturating_sub(ui::WIFI_PER_PAGE);
+                                }
+                                Some(RefreshMode::Fast)
+                            }
+                            _ => None,
+                        };
+                    }
+                    return None;
+                }
+                if let Some(target_ssid) = password_target.clone() {
+                    if let Some(pw_act) = ui::wifi_pw_action_at(x, y) {
+                        if let View::Wifi {
+                            ref mut password,
+                            ref mut show_password,
+                            ..
+                        } = self.view
+                        {
+                            match pw_act {
+                                ui::WifiPwAction::ToggleShow => *show_password = !*show_password,
+                                ui::WifiPwAction::Clear => password.clear(),
+                            }
+                        }
+                        return Some(RefreshMode::Fast);
+                    }
+                    if let Some(key) = ui::wifi_key_at(x, y, symbols) {
+                        match key {
+                            ui::WifiKey::Char(ch) => {
+                                let out = if shift && ch.is_ascii_alphabetic() {
+                                    ch.to_ascii_uppercase()
+                                } else {
+                                    ch
+                                };
+                                if let View::Wifi {
+                                    ref mut password, ..
+                                } = self.view
+                                    && password.len() < 64
+                                {
+                                    password.push(out);
+                                }
+                            }
+                            ui::WifiKey::Space => {
+                                if let View::Wifi {
+                                    ref mut password, ..
+                                } = self.view
+                                    && password.len() < 64
+                                {
+                                    password.push(' ');
+                                }
+                            }
+                            ui::WifiKey::Backspace => {
+                                if let View::Wifi {
+                                    ref mut password, ..
+                                } = self.view
+                                {
+                                    password.pop();
+                                }
+                            }
+                            ui::WifiKey::Shift => {
+                                if let View::Wifi { ref mut shift, .. } = self.view {
+                                    *shift = !*shift;
+                                }
+                            }
+                            ui::WifiKey::Symbols => {
+                                if let View::Wifi {
+                                    ref mut symbols, ..
+                                } = self.view
+                                {
+                                    *symbols = !*symbols;
+                                }
+                            }
+                            ui::WifiKey::Connect => {
+                                let pw_opt = (!password.is_empty()).then_some(password.as_str());
+                                let res = crate::transfer::connect_wifi_network(
+                                    &target_ssid,
+                                    pw_opt,
+                                    None,
+                                );
+                                self.wifi_status = crate::transfer::probe_wifi_status();
+                                if let View::Wifi {
+                                    ref mut password_target,
+                                    ref mut status_msg,
+                                    ..
+                                } = self.view
+                                {
+                                    match res {
+                                        Ok(()) => {
+                                            *password_target = None;
+                                            *status_msg = Some(
+                                                crate::storage::tr(
+                                                    lang,
+                                                    "已发起连接，请稍候刷新网络状态",
+                                                    "Connecting… refresh in a moment",
+                                                )
+                                                .to_string(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            *status_msg = Some(err);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = (show_password, return_to_menu);
+                        return Some(RefreshMode::Fast);
+                    }
+                    return None;
+                }
+                if !networks.is_empty() {
+                    let safe_sel = selected.min(networks.len() - 1);
+                    let page_start = (safe_sel / ui::WIFI_PER_PAGE) * ui::WIFI_PER_PAGE;
+                    let page_count = (networks.len() - page_start).min(ui::WIFI_PER_PAGE);
+                    if let Some((slot, hit_forget)) = ui::wifi_list_row_at(x, y, page_count) {
+                        let target_idx = page_start + slot;
+                        let net = networks[target_idx].clone();
+                        if hit_forget && net.saved {
+                            if let Some(id) = net.network_id {
+                                let res = crate::transfer::forget_wifi_network(id);
+                                if let View::Wifi {
+                                    ref mut networks,
+                                    ref mut selected,
+                                    ref mut status_msg,
+                                    ..
+                                } = self.view
+                                {
+                                    match res {
+                                        Ok(()) => {
+                                            networks.remove(target_idx);
+                                            *selected =
+                                                (*selected).min(networks.len().saturating_sub(1));
+                                            *status_msg = Some(
+                                                crate::storage::tr(
+                                                    lang,
+                                                    "已忘记该网络",
+                                                    "Network removed",
+                                                )
+                                                .to_string(),
+                                            );
+                                        }
+                                        Err(err) => *status_msg = Some(err),
+                                    }
+                                }
+                                return Some(RefreshMode::Fast);
+                            }
+                            return None;
+                        }
+                        if net.saved {
+                            let res = crate::transfer::connect_wifi_network(
+                                &net.ssid,
+                                None,
+                                net.network_id,
+                            );
+                            if let View::Wifi {
+                                ref mut selected,
+                                ref mut status_msg,
+                                ..
+                            } = self.view
+                            {
+                                *selected = target_idx;
+                                *status_msg = Some(match res {
+                                    Ok(()) => crate::storage::tr(
+                                        lang,
+                                        "正在切换至已保存网络…",
+                                        "Connecting to saved network…",
+                                    )
+                                    .to_string(),
+                                    Err(err) => err,
+                                });
+                            }
+                        } else if let View::Wifi {
+                            ref mut selected,
+                            ref mut password_target,
+                            ref mut password,
+                            ref mut status_msg,
+                            ..
+                        } = self.view
+                        {
+                            *selected = target_idx;
+                            *password_target = Some(net.ssid);
+                            password.clear();
+                            *status_msg = None;
+                        }
+                        return Some(RefreshMode::Fast);
+                    }
+                }
+                None
+            }
+            View::SystemTools { confirm_reboot, .. } => {
+                if y >= TRANSFER_FOOTER_Y {
+                    if let Some(ui::TocFooterAction::Back) = ui::toc_footer_at(x, y, 1) {
+                        return self.handle_command(AppCommand::Back);
+                    }
+                    return None;
+                }
+                match ui::systools_action_at(x, y, confirm_reboot)? {
+                    ui::SystemToolsAction::OpenWifi => self.handle_command(AppCommand::OpenWifi),
+                    ui::SystemToolsAction::ToggleLanguage => {
+                        self.handle_command(AppCommand::ToggleLanguage)
+                    }
+                    ui::SystemToolsAction::ToggleEcoMode => {
+                        self.handle_command(AppCommand::ToggleEcoMode)
+                    }
+                    ui::SystemToolsAction::ToggleAutoWifiOff => {
+                        self.handle_command(AppCommand::ToggleAutoWifiOff)
+                    }
+                    ui::SystemToolsAction::TogglePagePressLock => {
+                        self.handle_command(AppCommand::TogglePagePressLock)
+                    }
+                    ui::SystemToolsAction::CyclePagePressSensitivity => {
+                        self.handle_command(AppCommand::CyclePagePressSensitivity)
+                    }
+                    ui::SystemToolsAction::CycleHapticStrength => {
+                        self.handle_command(AppCommand::CycleHapticStrength)
+                    }
+                    ui::SystemToolsAction::TimezoneMinus => {
+                        self.handle_command(AppCommand::AdjustTimezone(-30))
+                    }
+                    ui::SystemToolsAction::TimezonePlus => {
+                        self.handle_command(AppCommand::AdjustTimezone(30))
+                    }
+                    ui::SystemToolsAction::CycleStandbyMode => {
+                        self.handle_command(AppCommand::CycleStandbyMode)
+                    }
+                    ui::SystemToolsAction::ClearCache => {
+                        self.handle_command(AppCommand::ClearBookCache)
+                    }
+                    ui::SystemToolsAction::RequestReboot => {
+                        self.handle_command(AppCommand::RequestReboot)
+                    }
+                    ui::SystemToolsAction::ConfirmReboot => {
+                        self.handle_command(AppCommand::ConfirmReboot)
+                    }
+                    ui::SystemToolsAction::CancelReboot => {
+                        if let View::SystemTools {
+                            ref mut confirm_reboot,
+                            ..
+                        } = self.view
+                        {
+                            *confirm_reboot = false;
+                        }
+                        Some(RefreshMode::Fast)
+                    }
+                }
+            }
             View::Reader {
                 show_menu: false, ..
             } => {
@@ -825,18 +1546,36 @@ impl App {
                     (x, y, SCREEN_WIDTH, SCREEN_HEIGHT)
                 };
                 // Top-right corner toggles dog-ear bookmark.
-                if lx >= lw.saturating_sub(150) && ly <= 150 {
+                if lx >= lw.saturating_sub(124) && ly <= 124 {
                     return self.handle_command(AppCommand::ToggleBookmark);
                 }
-                if ly >= lh.saturating_sub(130) {
-                    return self.handle_command(AppCommand::CycleFooterMode);
+                // Tap an inline figure/illustration (excluding full-bleed comic pages) to inspect full-screen.
+                if let Some(img) = self.pages[self.page_index].images.iter().find(|im| {
+                    let full_bleed = im.width >= lw * 85 / 100 && im.height >= lh * 75 / 100;
+                    !full_bleed
+                        && (im.x..im.x + im.width).contains(&lx)
+                        && (im.y..im.y + im.height).contains(&ly)
+                }) {
+                    self.view = View::ImageZoom {
+                        block_index: img.block_index,
+                        rotated: false,
+                    };
+                    return Some(RefreshMode::Full);
                 }
+                if ly >= lh.saturating_sub(92) {
+                    return if self.state.footer_tap_cycles {
+                        self.handle_command(AppCommand::CycleFooterMode)
+                    } else {
+                        None
+                    };
+                }
+                let flip_horiz = self.state.left_handed ^ self.state.manga_rtl;
                 match self.state.tap_zone_mode {
                     crate::storage::TapZoneMode::Standard => {
                         let left_zone = (lw as f32 * 0.28) as usize;
                         let right_zone = (lw as f32 * 0.72) as usize;
                         if lx < left_zone || lx > right_zone {
-                            self.handle_command(if (lx > right_zone) != self.state.left_handed {
+                            self.handle_command(if (lx > right_zone) != flip_horiz {
                                 AppCommand::PageNext
                             } else {
                                 AppCommand::PagePrev
@@ -852,8 +1591,8 @@ impl App {
                         if top_mid {
                             self.handle_command(AppCommand::ToggleMenu)
                         } else if ly < (lh as f32 * 0.50) as usize
-                            && ((!self.state.left_handed && lx < (lw as f32 * 0.30) as usize)
-                                || (self.state.left_handed && lx > (lw as f32 * 0.70) as usize))
+                            && ((!flip_horiz && lx < (lw as f32 * 0.30) as usize)
+                                || (flip_horiz && lx > (lw as f32 * 0.70) as usize))
                         {
                             self.handle_command(AppCommand::PagePrev)
                         } else {
@@ -885,10 +1624,97 @@ impl App {
                 let hit = ui::menu_hit_at(x, y, self.menu_tab, self.can_jump_back());
                 self.execute_menu_hit(hit)
             }
+            View::ImageZoom {
+                block_index,
+                rotated,
+            } => match ui::image_zoom_footer_at(x, y) {
+                Some(ui::ImageZoomAction::Rotate) => {
+                    self.view = View::ImageZoom {
+                        block_index,
+                        rotated: !rotated,
+                    };
+                    Some(RefreshMode::Full)
+                }
+                Some(ui::ImageZoomAction::Close) => {
+                    self.view = View::Reader {
+                        show_menu: false,
+                        menu_selected: 0,
+                    };
+                    Some(RefreshMode::Full)
+                }
+                None => None,
+            },
+            View::ShelfSearch {
+                ref query,
+                selected,
+            } => {
+                let mut q = query.clone();
+                if ui::toc_footer_at(x, y, 1) == Some(ui::TocFooterAction::Back) {
+                    return self.handle_command(AppCommand::Back);
+                }
+                if (ui::SEARCH_QUERY_Y..ui::SEARCH_QUERY_Y + ui::SEARCH_QUERY_H).contains(&y)
+                    && x >= SCREEN_WIDTH - HOME_MARGIN_X - 116
+                {
+                    q.clear();
+                    self.view = View::ShelfSearch {
+                        query: q,
+                        selected: 0,
+                    };
+                    return Some(RefreshMode::Fast);
+                }
+                let matches = self.shelf_search_indices(&q);
+                if let Some(slot) = ui::shelf_search_result_at(x, y, matches.len()) {
+                    let shelf_idx = matches[slot];
+                    self.view = View::Home {
+                        selected: shelf_idx + 1,
+                    };
+                    return self.handle_command(AppCommand::Confirm);
+                }
+                if let Some(key) = ui::search_key_at(x, y) {
+                    match key {
+                        ui::SearchKey::Char(ch) => {
+                            if q.chars().count() < 28 {
+                                q.push(ch);
+                            }
+                            self.view = View::ShelfSearch {
+                                query: q,
+                                selected: 0,
+                            };
+                        }
+                        ui::SearchKey::Space => {
+                            if !q.is_empty() && q.chars().count() < 28 {
+                                q.push(' ');
+                            }
+                            self.view = View::ShelfSearch {
+                                query: q,
+                                selected: 0,
+                            };
+                        }
+                        ui::SearchKey::Backspace => {
+                            q.pop();
+                            self.view = View::ShelfSearch {
+                                query: q,
+                                selected: 0,
+                            };
+                        }
+                        ui::SearchKey::Search => {
+                            if let Some(&shelf_idx) = matches.get(selected) {
+                                self.view = View::Home {
+                                    selected: shelf_idx + 1,
+                                };
+                                return self.handle_command(AppCommand::Confirm);
+                            }
+                        }
+                    }
+                    return Some(RefreshMode::Fast);
+                }
+                None
+            }
             View::ShelfActions { action, .. } => {
                 let cmd = match ui::shelf_button_at(action, x, y)? {
                     ui::ShelfButton::Reset => AppCommand::ResetSelected,
                     ui::ShelfButton::Delete => AppCommand::DeleteSelected,
+                    ui::ShelfButton::ToggleFinished => AppCommand::ToggleBookFinished,
                     ui::ShelfButton::Confirm => AppCommand::Confirm,
                     ui::ShelfButton::Cancel => AppCommand::Back,
                 };
@@ -897,6 +1723,9 @@ impl App {
             View::Home { selected } => {
                 if ui::home_quit_hit(x, y) {
                     return self.handle_command(AppCommand::Quit);
+                }
+                if ui::rect_contains(ui::home_search_btn_rect(), x, y) {
+                    return self.handle_command(AppCommand::OpenShelfSearch);
                 }
                 if let Some(dock) = ui::home_dock_at(x, y) {
                     return self.handle_command(match dock {
@@ -923,10 +1752,42 @@ impl App {
                     if (sort_x..sort_x + ui::HOME_SORT_W).contains(&x) {
                         return self.handle_command(AppCommand::CycleShelfSort);
                     }
-                    if (HOME_HIGHLIGHTS_CHIP_X..sort_x).contains(&x)
-                        && (!self.state.highlights.is_empty() || !self.state.bookmarks.is_empty())
+                    if ui::rect_contains(ui::home_view_btn_rect(total_pages), x, y) {
+                        return self.handle_command(AppCommand::ToggleShelfView);
+                    }
+                    if ui::rect_contains(ui::home_filter_btn_rect(total_pages), x, y) {
+                        return self.handle_command(AppCommand::CycleShelfFilter);
+                    }
+                    if !self.shelf_folders().is_empty()
+                        && ui::rect_contains(ui::home_folder_btn_rect(total_pages), x, y)
                     {
-                        return self.handle_command(AppCommand::OpenHighlights);
+                        return self.handle_command(AppCommand::CycleShelfFolder);
+                    }
+                    return None;
+                }
+                let filtered = self.filtered_shelf_indices();
+                let total_shelf = 1 + filtered.len();
+                if self.state.shelf_grid {
+                    if let Some((slot, hit_manage)) = ui::home_grid_slot_at(x, y) {
+                        let page = home_shelf_page(selected);
+                        let global_idx = page * HOME_SHELF_PAGE_SIZE + slot;
+                        if global_idx < total_shelf {
+                            if global_idx < filtered.len() && hit_manage {
+                                let shelf_idx = filtered[global_idx];
+                                self.view = View::ShelfActions {
+                                    selected: shelf_idx + 1,
+                                    action: ui::ShelfAction::Choose,
+                                };
+                                return Some(RefreshMode::Fast);
+                            }
+                            let mapped = if global_idx < filtered.len() {
+                                filtered[global_idx] + 1
+                            } else {
+                                self.shelf_books.len() + 1
+                            };
+                            self.view = View::Home { selected: mapped };
+                            return self.handle_command(AppCommand::Confirm);
+                        }
                     }
                     return None;
                 }
@@ -936,34 +1797,88 @@ impl App {
                     let row = (y - HOME_SHELF_ROW_Y) / HOME_SHELF_ROW_H;
                     let page = home_shelf_page(selected);
                     let global_idx = page * HOME_SHELF_PAGE_SIZE + row;
-                    let total_shelf = 1 + self.shelf_books.len();
                     if global_idx < total_shelf {
-                        if global_idx < self.shelf_books.len() && x >= ui::HOME_MANAGE_X {
+                        if global_idx < filtered.len() && x >= ui::HOME_MANAGE_X {
+                            let shelf_idx = filtered[global_idx];
                             self.view = View::ShelfActions {
-                                selected: global_idx + 1,
+                                selected: shelf_idx + 1,
                                 action: ui::ShelfAction::Choose,
                             };
                             return Some(RefreshMode::Fast);
                         }
-                        self.view = View::Home {
-                            selected: global_idx + 1,
+                        let mapped = if global_idx < filtered.len() {
+                            filtered[global_idx] + 1
+                        } else {
+                            self.shelf_books.len() + 1
                         };
+                        self.view = View::Home { selected: mapped };
                         return self.handle_command(AppCommand::Confirm);
                     }
                 }
                 None
             }
             View::Toc { selected } => {
-                if (ui::TOC_JUMP_BTN_Y..ui::TOC_JUMP_BTN_Y + ui::TOC_JUMP_BTN_H).contains(&y)
-                    && (ui::TOC_JUMP_BTN_X..ui::TOC_JUMP_BTN_X + ui::TOC_JUMP_BTN_W).contains(&x)
-                {
+                let visible = self.visible_toc_rows();
+                let has_hierarchy = self.book.has_toc_hierarchy();
+                let has_aux = self.book.toc_has_auxiliary_rows();
+                let layout = ui::toc_header_layout(has_hierarchy, has_aux);
+                let (row_y0, row_h) = ui::toc_row_metrics(has_hierarchy);
+                if ui::rect_contains(layout.jump_rect, x, y) {
                     return self.handle_command(AppCommand::OpenTocJump);
                 }
-                if (TOC_ROW_Y..TOC_ROW_Y + TOC_MAX_ROWS * TOC_ROW_H).contains(&y) {
+                if ui::rect_contains(layout.search_rect, x, y) {
+                    return self.handle_command(AppCommand::OpenSearch);
+                }
+                if let Some(ar) = layout.aux_rect
+                    && ui::rect_contains(ar, x, y)
+                {
+                    return self.handle_command(AppCommand::ToggleTocHideAux);
+                }
+                if let Some(fr) = layout.fold_rect
+                    && ui::rect_contains(fr, x, y)
+                {
+                    let next_sel = self.toggle_all_toc_sections(selected);
+                    self.view = View::Toc { selected: next_sel };
+                    return Some(RefreshMode::Fast);
+                }
+                if has_hierarchy
+                    && (ui::TOC_BREADCRUMB_Y..ui::TOC_BREADCRUMB_Y + ui::TOC_BREADCRUMB_H)
+                        .contains(&y)
+                    && (HOME_MARGIN_X..SCREEN_WIDTH - HOME_MARGIN_X).contains(&x)
+                {
                     let page_start = (selected / TOC_MAX_ROWS) * TOC_MAX_ROWS;
-                    let target = page_start + (y - TOC_ROW_Y) / TOC_ROW_H;
-                    if target < self.book.chapters.len() {
-                        self.view = View::Toc { selected: target };
+                    if let Some(&first_ch) = visible.get(page_start)
+                        && let Some(parent_idx) = self.book.toc_parent_of(first_ch)
+                    {
+                        let next_sel = self.toggle_toc_section(parent_idx);
+                        self.view = View::Toc { selected: next_sel };
+                        return Some(RefreshMode::Fast);
+                    }
+                    return None;
+                }
+                if (row_y0..row_y0 + TOC_MAX_ROWS * row_h).contains(&y)
+                    && (HOME_MARGIN_X..SCREEN_WIDTH - HOME_MARGIN_X).contains(&x)
+                {
+                    let page_start = (selected / TOC_MAX_ROWS) * TOC_MAX_ROWS;
+                    let vis_idx = page_start + (y - row_y0) / row_h;
+                    if let Some(&ch_idx) = visible.get(vis_idx) {
+                        if self.book.toc_child_count(ch_idx) > 0 {
+                            let is_collapsed = self.toc_collapsed.contains(&ch_idx);
+                            let hit_toggle_pill =
+                                x >= SCREEN_WIDTH - HOME_MARGIN_X - ui::TOC_ROW_TOGGLE_W - 12;
+                            let indent = if self.book.chapters[ch_idx].toc_level > 0 {
+                                42
+                            } else {
+                                0
+                            };
+                            let hit_left_arrow = x < HOME_MARGIN_X + indent + 68;
+                            if is_collapsed || hit_toggle_pill || hit_left_arrow {
+                                let next_sel = self.toggle_toc_section(ch_idx);
+                                self.view = View::Toc { selected: next_sel };
+                                return Some(RefreshMode::Fast);
+                            }
+                        }
+                        self.view = View::Toc { selected: vis_idx };
                         return self.handle_command(AppCommand::Confirm);
                     }
                 }
@@ -977,13 +1892,13 @@ impl App {
                         .min(TOC_SCRUB_STOPS.len() - 1);
                     return self.handle_command(AppCommand::JumpPercent(TOC_SCRUB_STOPS[idx]));
                 }
-                let total_toc_pages = self.book.chapters.len().max(1).div_ceil(TOC_MAX_ROWS);
+                let total_toc_pages = visible.len().max(1).div_ceil(TOC_MAX_ROWS);
                 if let Some(foot) = ui::toc_footer_at(x, y, total_toc_pages) {
                     return match foot {
                         ui::TocFooterAction::Back => self.handle_command(AppCommand::Back),
                         ui::TocFooterAction::NextPage => {
-                            let next = (selected + TOC_MAX_ROWS)
-                                .min(self.book.chapters.len().saturating_sub(1));
+                            let next =
+                                (selected + TOC_MAX_ROWS).min(visible.len().saturating_sub(1));
                             self.view = View::Toc { selected: next };
                             Some(RefreshMode::Fast)
                         }
@@ -994,14 +1909,189 @@ impl App {
                         }
                     };
                 }
-                self.handle_command(AppCommand::Back)
+                None
             }
             View::TocJump { .. } => {
-                if y >= TRANSFER_FOOTER_Y {
+                if ui::toc_footer_at(x, y, 1) == Some(ui::TocFooterAction::Back) {
                     return self.handle_command(AppCommand::Back);
                 }
                 if let Some(key) = ui::keypad_key_at(x, y) {
                     return self.handle_command(AppCommand::KeypadInput(key));
+                }
+                None
+            }
+            View::Search {
+                ref query,
+                ref keywords,
+                ref hits,
+                selected,
+                keyboard_open,
+            } => {
+                let mut query = query.clone();
+                let keywords = keywords.clone();
+                let mut hits = hits.clone();
+                let per_page = ui::search_results_per_page(keyboard_open);
+                let total_pages = hits.len().max(1).div_ceil(per_page);
+
+                if let Some(action) = ui::search_header_at(x, y) {
+                    match action {
+                        ui::SearchHeaderAction::Clear => {
+                            query.clear();
+                            hits.clear();
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: 0,
+                                keyboard_open: true,
+                            };
+                        }
+                        ui::SearchHeaderAction::ToggleKeyboard => {
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected,
+                                keyboard_open: !keyboard_open,
+                            };
+                        }
+                    }
+                    return Some(RefreshMode::Fast);
+                }
+                if let Some(chip_idx) = ui::search_chip_at(x, y, keywords.len()) {
+                    query = keywords[chip_idx].clone();
+                    hits = if query == "图表" {
+                        self.book.extract_figures_and_tables(40)
+                    } else {
+                        self.book.search(&query, 40)
+                    };
+                    self.view = View::Search {
+                        query,
+                        keywords,
+                        hits,
+                        selected: 0,
+                        keyboard_open: false,
+                    };
+                    return Some(RefreshMode::Fast);
+                }
+                if keyboard_open && let Some(key) = ui::search_key_at(x, y) {
+                    match key {
+                        ui::SearchKey::Char(ch) => {
+                            if query.chars().count() < 28 {
+                                query.push(ch);
+                                hits = self.book.search(&query, 40);
+                            }
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: 0,
+                                keyboard_open: true,
+                            };
+                        }
+                        ui::SearchKey::Space => {
+                            if !query.is_empty() && query.chars().count() < 28 {
+                                query.push(' ');
+                                hits = self.book.search(&query, 40);
+                            }
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: 0,
+                                keyboard_open: true,
+                            };
+                        }
+                        ui::SearchKey::Backspace => {
+                            query.pop();
+                            hits = if query.trim().is_empty() {
+                                Vec::new()
+                            } else {
+                                self.book.search(&query, 40)
+                            };
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: 0,
+                                keyboard_open: true,
+                            };
+                        }
+                        ui::SearchKey::Search => {
+                            hits = self.book.search(&query, 40);
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: 0,
+                                keyboard_open: false,
+                            };
+                        }
+                    }
+                    return Some(RefreshMode::Fast);
+                }
+                if let Some(slot) = ui::search_result_at(x, y, keyboard_open, hits.len()) {
+                    let safe_sel = if hits.is_empty() {
+                        0
+                    } else {
+                        selected.min(hits.len() - 1)
+                    };
+                    let page_start = (safe_sel / per_page) * per_page;
+                    let idx = page_start + slot;
+                    if let Some(hit) = hits.get(idx).cloned() {
+                        self.push_jump_history();
+                        self.jump_to_chapter(hit.chapter_index, 0);
+                        let target_page = self
+                            .pages
+                            .iter()
+                            .position(|p| {
+                                p.paragraphs
+                                    .iter()
+                                    .any(|r| r.block_index == hit.block_index)
+                            })
+                            .unwrap_or(0);
+                        self.page_index = target_page;
+                        self.persist_progress();
+                        self.view = View::Reader {
+                            show_menu: false,
+                            menu_selected: 0,
+                        };
+                        return Some(RefreshMode::Full);
+                    }
+                }
+                if let Some(foot) = ui::toc_footer_at(x, y, total_pages) {
+                    return match foot {
+                        ui::TocFooterAction::Back => self.handle_command(AppCommand::Back),
+                        ui::TocFooterAction::NextPage if !hits.is_empty() => {
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: (selected + per_page).min(selected + per_page),
+                                keyboard_open,
+                            };
+                            if let View::Search {
+                                ref hits,
+                                ref mut selected,
+                                ..
+                            } = self.view
+                            {
+                                *selected = (*selected).min(hits.len().saturating_sub(1));
+                            }
+                            Some(RefreshMode::Fast)
+                        }
+                        ui::TocFooterAction::PrevPage if !hits.is_empty() => {
+                            self.view = View::Search {
+                                query,
+                                keywords,
+                                hits,
+                                selected: selected.saturating_sub(per_page),
+                                keyboard_open,
+                            };
+                            Some(RefreshMode::Fast)
+                        }
+                        _ => None,
+                    };
                 }
                 None
             }
@@ -1039,7 +2129,7 @@ impl App {
                 None
             }
             View::Dictionary { ref terms, .. } => {
-                if y >= TRANSFER_FOOTER_Y {
+                if ui::toc_footer_at(x, y, 1) == Some(ui::TocFooterAction::Back) {
                     return self.handle_command(AppCommand::Back);
                 }
                 if let Some(idx) = ui::dict_term_at(x, y, terms.len()) {
@@ -1104,9 +2194,6 @@ impl App {
                             }
                         };
                     }
-                    if x >= SCREEN_WIDTH - HOME_MARGIN_X - 240 {
-                        return self.handle_command(AppCommand::Back);
-                    }
                     return None;
                 }
                 let entries = self.list_tab_files(tab);
@@ -1142,6 +2229,9 @@ impl App {
                 selected,
                 return_to_home,
             } => {
+                if ui::rect_contains(ui::HIGHLIGHTS_SCOPE_RECT, x, y) {
+                    return self.handle_command(AppCommand::ToggleHighlightsScope);
+                }
                 if let Some(next_tab) = ui::highlights_tab_at(x, y) {
                     self.highlights_tab = next_tab;
                     self.view = View::Highlights {
@@ -1151,8 +2241,8 @@ impl App {
                     return Some(RefreshMode::Fast);
                 }
                 let total = match self.highlights_tab {
-                    ui::HighlightsTab::Highlights => self.state.highlights.len(),
-                    ui::HighlightsTab::Bookmarks => self.state.bookmarks.len(),
+                    ui::HighlightsTab::Highlights => self.visible_highlight_indices().len(),
+                    ui::HighlightsTab::Bookmarks => self.visible_bookmark_indices().len(),
                 };
                 let total_pages = total.div_ceil(HIGHLIGHTS_PER_PAGE).max(1);
                 if let Some(foot) = ui::highlights_footer_at(x, y, total_pages) {
@@ -1174,9 +2264,6 @@ impl App {
                         }
                         _ => None,
                     };
-                }
-                if y >= TRANSFER_FOOTER_Y {
-                    return self.handle_command(AppCommand::Back);
                 }
                 if total > 0
                     && (HIGHLIGHT_CARD_Y..HIGHLIGHT_CARD_Y + HIGHLIGHTS_PER_PAGE * HIGHLIGHT_CARD_H)
@@ -1259,6 +2346,23 @@ impl App {
                 AppCommand::ToggleAutoCrop => {
                     self.state.auto_crop_margins = !self.state.auto_crop_margins;
                     self.repaginate_preserving_ratio();
+                    self.persist_progress();
+                    return Some(RefreshMode::Full);
+                }
+                AppCommand::ToggleComicSplitSpreads => {
+                    self.state.comic_split_spreads = !self.state.comic_split_spreads;
+                    self.repaginate_preserving_ratio();
+                    self.persist_progress();
+                    return Some(RefreshMode::Full);
+                }
+                AppCommand::ToggleMangaRtl => {
+                    self.state.manga_rtl = !self.state.manga_rtl;
+                    self.repaginate_preserving_ratio();
+                    self.persist_progress();
+                    return Some(RefreshMode::Full);
+                }
+                AppCommand::ToggleFooterTapCycles => {
+                    self.state.footer_tap_cycles = !self.state.footer_tap_cycles;
                 }
                 _ => return self.dispatch_view_command(cmd),
             }
@@ -1280,21 +2384,32 @@ impl App {
                         } else {
                             (selected + n - 1) % n
                         };
+                        self.select_sentence = None;
                         self.view = View::SelectParagraph { selected };
                         return Some(RefreshMode::Fast);
                     }
                     AppCommand::Confirm | AppCommand::SaveBookmark => {
                         let region = regions.get(selected)?;
                         let chapter = &self.book.chapters[self.chapter_index];
-                        let excerpt = chapter.blocks.get(region.block_index)?.plain_text()?;
-                        self.state.add_highlight(
+                        let full = chapter.blocks.get(region.block_index)?.plain_text()?;
+                        let excerpt = if let Some(sidx) = self.select_sentence {
+                            layout::split_sentences(&full)
+                                .get(sidx)
+                                .cloned()
+                                .unwrap_or(full)
+                        } else {
+                            full
+                        };
+                        self.state.add_highlight_block(
                             &self.book_id,
                             &self.book.title,
                             &chapter.title,
                             self.chapter_index,
                             self.page_index,
+                            Some(region.block_index),
                             excerpt,
                         );
+                        self.select_sentence = None;
                         self.persist_state();
                     }
                     AppCommand::LookupSelected => {
@@ -1320,15 +2435,55 @@ impl App {
                         };
                         return Some(RefreshMode::Full);
                     }
-                    AppCommand::Back | AppCommand::ToggleMenu => {}
+                    AppCommand::SearchSelected => {
+                        let region = regions.get(selected)?;
+                        let chapter = &self.book.chapters[self.chapter_index];
+                        let excerpt = chapter.blocks.get(region.block_index)?.plain_text()?;
+                        let terms = crate::dict::extract_lookup_terms(&excerpt, 8);
+                        let query = terms.first().cloned().unwrap_or_default();
+                        let hits = if query.is_empty() {
+                            Vec::new()
+                        } else {
+                            self.book.search(&query, 40)
+                        };
+                        self.view = View::Search {
+                            query,
+                            keywords: terms,
+                            hits,
+                            selected: 0,
+                            keyboard_open: false,
+                        };
+                        return Some(RefreshMode::Full);
+                    }
+                    AppCommand::Back | AppCommand::ToggleMenu => {
+                        self.select_sentence = None;
+                    }
                     _ => return None,
                 }
+                self.select_sentence = None;
                 self.view = View::Reader {
                     show_menu: false,
                     menu_selected: 0,
                 };
                 Some(RefreshMode::Partial)
             }
+            View::ImageZoom { .. } => match cmd {
+                AppCommand::Back | AppCommand::Confirm | AppCommand::ToggleMenu => {
+                    self.view = View::Reader {
+                        show_menu: false,
+                        menu_selected: 0,
+                    };
+                    Some(RefreshMode::Full)
+                }
+                _ => None,
+            },
+            View::ShelfSearch { .. } => match cmd {
+                AppCommand::Back | AppCommand::ToggleMenu => {
+                    self.view = View::Home { selected: 0 };
+                    Some(RefreshMode::Full)
+                }
+                _ => None,
+            },
             View::ConfirmHandoff {
                 return_to_home,
                 ref script_path,
@@ -1505,9 +2660,21 @@ impl App {
                 selected,
                 return_to_home,
             } => {
+                if cmd == AppCommand::ToggleHighlightsScope {
+                    self.state.highlights_current_book_only =
+                        !self.state.highlights_current_book_only;
+                    self.view = View::Highlights {
+                        selected: 0,
+                        return_to_home,
+                    };
+                    self.persist_state();
+                    return Some(RefreshMode::Fast);
+                }
+                let vis_h = self.visible_highlight_indices();
+                let vis_b = self.visible_bookmark_indices();
                 let total = match self.highlights_tab {
-                    ui::HighlightsTab::Highlights => self.state.highlights.len(),
-                    ui::HighlightsTab::Bookmarks => self.state.bookmarks.len(),
+                    ui::HighlightsTab::Highlights => vis_h.len(),
+                    ui::HighlightsTab::Bookmarks => vis_b.len(),
                 };
                 match cmd {
                     AppCommand::PageNext if total > 0 => {
@@ -1531,14 +2698,16 @@ impl App {
                     }
                     AppCommand::Confirm if total > 0 => {
                         let safe_sel = selected.min(total - 1);
-                        let real_idx = total - 1 - safe_sel;
+                        let cache_dir = self.base_dir.join("cache");
                         match self.highlights_tab {
                             ui::HighlightsTab::Highlights => {
+                                let real_idx = vis_h[total - 1 - safe_sel];
                                 let h = self.state.highlights[real_idx].clone();
                                 if !h.book_id.is_empty() && h.book_id != self.book_id {
                                     if h.book_id == "demo" {
                                         self.open_book(Book::demo(), "demo".to_string());
-                                    } else if let Ok(book) = Book::from_file(Path::new(&h.book_id))
+                                    } else if let Ok(book) =
+                                        Book::from_file_cached(Path::new(&h.book_id), &cache_dir)
                                     {
                                         self.open_book(book, h.book_id);
                                     } else {
@@ -1550,11 +2719,13 @@ impl App {
                                 self.jump_to_chapter(h.chapter_index, h.page_index);
                             }
                             ui::HighlightsTab::Bookmarks => {
+                                let real_idx = vis_b[total - 1 - safe_sel];
                                 let b = self.state.bookmarks[real_idx].clone();
                                 if !b.book_id.is_empty() && b.book_id != self.book_id {
                                     if b.book_id == "demo" {
                                         self.open_book(Book::demo(), "demo".to_string());
-                                    } else if let Ok(book) = Book::from_file(Path::new(&b.book_id))
+                                    } else if let Ok(book) =
+                                        Book::from_file_cached(Path::new(&b.book_id), &cache_dir)
                                     {
                                         self.open_book(book, b.book_id);
                                     } else {
@@ -1574,15 +2745,16 @@ impl App {
                     }
                     AppCommand::DeleteSelected if total > 0 => {
                         let safe_sel = selected.min(total - 1);
-                        let real_idx = total - 1 - safe_sel;
                         let next_total = match self.highlights_tab {
                             ui::HighlightsTab::Highlights => {
+                                let real_idx = vis_h[total - 1 - safe_sel];
                                 self.state.remove_highlight(real_idx);
-                                self.state.highlights.len()
+                                self.visible_highlight_indices().len()
                             }
                             ui::HighlightsTab::Bookmarks => {
+                                let real_idx = vis_b[total - 1 - safe_sel];
                                 self.state.remove_bookmark_at(real_idx);
-                                self.state.bookmarks.len()
+                                self.visible_bookmark_indices().len()
                             }
                         };
                         self.persist_state();
@@ -1637,6 +2809,147 @@ impl App {
                 }
                 _ => None,
             },
+            View::Wifi { return_to_menu, .. } => match cmd {
+                AppCommand::Back | AppCommand::ToggleMenu => {
+                    if return_to_menu {
+                        self.view = View::Reader {
+                            show_menu: true,
+                            menu_selected: 0,
+                        };
+                    } else {
+                        let (cache_files, cache_bytes) =
+                            crate::storage::cache_dir_stats(&self.base_dir);
+                        let free_mb = crate::storage::storage_free_mb(&self.base_dir);
+                        self.view = View::SystemTools {
+                            confirm_reboot: false,
+                            status_msg: None,
+                            cache_files,
+                            cache_bytes,
+                            free_mb,
+                            return_to_menu: true,
+                        };
+                    }
+                    Some(RefreshMode::Full)
+                }
+                AppCommand::ToggleAutoWifiOff => {
+                    self.state.auto_wifi_off = !self.state.auto_wifi_off;
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                _ => None,
+            },
+            View::SystemTools { return_to_menu, .. } => match cmd {
+                AppCommand::Back | AppCommand::ToggleMenu => {
+                    self.view = if return_to_menu {
+                        View::Reader {
+                            show_menu: true,
+                            menu_selected: 0,
+                        }
+                    } else {
+                        View::Home { selected: 0 }
+                    };
+                    Some(RefreshMode::Full)
+                }
+                AppCommand::OpenWifi => {
+                    self.open_wifi_view(false);
+                    Some(RefreshMode::Full)
+                }
+                AppCommand::ToggleLanguage => {
+                    self.state.ui_lang = self.state.ui_lang.toggle();
+                    self.persist_state();
+                    Some(RefreshMode::Full)
+                }
+                AppCommand::ToggleEcoMode => {
+                    self.toggle_eco_mode();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ToggleAutoWifiOff => {
+                    self.state.auto_wifi_off = !self.state.auto_wifi_off;
+                    if self.state.auto_wifi_off {
+                        self.device_status.wifi_enabled = Some(false);
+                        self.pending_wifi_enabled = Some(false);
+                    }
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::TogglePagePressLock => {
+                    let next = !self.state.pagepress_locked;
+                    self.state.pagepress_locked = next;
+                    self.pending_pagepress_locked = Some(next);
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::CyclePagePressSensitivity => {
+                    let next = self.state.pagepress_sensitivity.next();
+                    self.state.pagepress_sensitivity = next;
+                    self.pending_pagepress_sensitivity = Some(next);
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::CycleHapticStrength => {
+                    let next = self.state.effective_haptic_strength().next();
+                    self.state.set_haptic_strength(next);
+                    self.pending_haptic_strength = Some(next);
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::AdjustTimezone(delta_mins) => {
+                    let cur = crate::storage::effective_tz_offset_mins();
+                    let next = (cur + delta_mins).clamp(-720, 840);
+                    self.state.tz_offset_mins = Some(next);
+                    crate::storage::set_tz_offset_mins(Some(next));
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::CycleStandbyMode => {
+                    self.state.standby_mode = self.state.standby_mode.next();
+                    self.persist_state();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ClearBookCache => {
+                    let (removed, freed) = crate::storage::clear_folio_cache(&self.base_dir);
+                    self.shelf_thumbs.clear();
+                    let (cache_files, cache_bytes) =
+                        crate::storage::cache_dir_stats(&self.base_dir);
+                    let free_mb = crate::storage::storage_free_mb(&self.base_dir);
+                    let msg = match self.state.ui_lang {
+                        crate::storage::UiLang::Zh => format!(
+                            "已清理 {removed} 个缓存文件，释放 {}",
+                            crate::transfer::format_bytes(freed)
+                        ),
+                        crate::storage::UiLang::En => format!(
+                            "Cleared {removed} cache files ({})",
+                            crate::transfer::format_bytes(freed)
+                        ),
+                    };
+                    self.view = View::SystemTools {
+                        confirm_reboot: false,
+                        status_msg: Some(msg),
+                        cache_files,
+                        cache_bytes,
+                        free_mb,
+                        return_to_menu,
+                    };
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::RequestReboot => {
+                    if let View::SystemTools {
+                        ref mut confirm_reboot,
+                        ..
+                    } = self.view
+                    {
+                        *confirm_reboot = true;
+                    }
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ConfirmReboot => {
+                    self.stop_transfer_server();
+                    self.persist_state();
+                    self.pending_reboot = true;
+                    Some(RefreshMode::Full)
+                }
+                _ => None,
+            },
             View::ShelfActions { selected, action } => {
                 use ui::ShelfAction;
                 match (action, cmd) {
@@ -1655,6 +2968,19 @@ impl App {
                             action: ShelfAction::Delete,
                         }
                     }
+                    (ShelfAction::Choose, AppCommand::ToggleBookFinished) => {
+                        if let Some(entry) = selected
+                            .checked_sub(1)
+                            .and_then(|idx| self.shelf_books.get(idx))
+                        {
+                            let bid = entry.book_id.clone();
+                            let ch_hint = entry.chapters_hint;
+                            self.state.toggle_book_finished(&bid, ch_hint);
+                            self.persist_state();
+                        }
+                        self.view = View::Home { selected };
+                        return Some(RefreshMode::Fast);
+                    }
                     (ShelfAction::Reset | ShelfAction::Delete, AppCommand::Confirm) => {
                         self.apply_shelf_action(selected, action);
                         return Some(RefreshMode::Full);
@@ -1672,6 +2998,42 @@ impl App {
                         self.view = View::Home { selected: 0 };
                         self.persist_state();
                         Some(RefreshMode::Fast)
+                    }
+                    AppCommand::ToggleShelfView => {
+                        self.state.shelf_grid = !self.state.shelf_grid;
+                        self.persist_state();
+                        Some(RefreshMode::Fast)
+                    }
+                    AppCommand::CycleShelfFilter => {
+                        self.state.shelf_filter = self.state.shelf_filter.next();
+                        self.view = View::Home { selected: 0 };
+                        self.persist_state();
+                        Some(RefreshMode::Fast)
+                    }
+                    AppCommand::CycleShelfFolder => {
+                        let folders = self.shelf_folders();
+                        self.shelf_folder = match (&self.shelf_folder, folders.is_empty()) {
+                            (_, true) => None,
+                            (None, false) => folders.first().cloned(),
+                            (Some(cur), false) => {
+                                let pos = folders.iter().position(|f| f == cur);
+                                match pos {
+                                    Some(i) if i + 1 < folders.len() => {
+                                        Some(folders[i + 1].clone())
+                                    }
+                                    _ => None,
+                                }
+                            }
+                        };
+                        self.view = View::Home { selected: 0 };
+                        Some(RefreshMode::Fast)
+                    }
+                    AppCommand::OpenShelfSearch => {
+                        self.view = View::ShelfSearch {
+                            query: String::new(),
+                            selected: 0,
+                        };
+                        Some(RefreshMode::Full)
                     }
                     AppCommand::DeleteSelected | AppCommand::ResetSelected
                         if (1..=self.shelf_books.len()).contains(&selected) =>
@@ -1714,7 +3076,8 @@ impl App {
                             };
                             Some(RefreshMode::Full)
                         } else if let Some(entry) = self.shelf_books.get(selected - 1).cloned() {
-                            let book = match Book::from_file(&entry.path) {
+                            let cache_dir = self.base_dir.join("cache");
+                            let book = match Book::from_file_cached(&entry.path, &cache_dir) {
                                 Ok(book) => book,
                                 Err(error) => {
                                     let message =
@@ -1832,7 +3195,8 @@ impl App {
                 }
             }
             View::Toc { selected } => {
-                let count = self.book.chapters.len().max(1);
+                let visible = self.visible_toc_rows();
+                let count = visible.len().max(1);
                 match cmd {
                     AppCommand::PageNext => {
                         self.view = View::Toc {
@@ -1851,10 +3215,12 @@ impl App {
                         Some(RefreshMode::Fast)
                     }
                     AppCommand::Confirm => {
-                        if selected != self.chapter_index {
+                        let target_ch =
+                            visible.get(selected).copied().unwrap_or(self.chapter_index);
+                        if target_ch != self.chapter_index {
                             self.push_jump_history();
                         }
-                        self.jump_to_chapter(selected, 0);
+                        self.jump_to_chapter(target_ch, 0);
                         self.view = View::Reader {
                             show_menu: false,
                             menu_selected: 0,
@@ -1881,6 +3247,53 @@ impl App {
                             digits: String::new(),
                         };
                         Some(RefreshMode::Full)
+                    }
+                    AppCommand::OpenSearch => {
+                        self.open_search_view();
+                        Some(RefreshMode::Full)
+                    }
+                    AppCommand::ToggleTocHideAux => {
+                        self.state.toc_hide_aux = !self.state.toc_hide_aux;
+                        let next_sel = self.visible_index_for_chapter(self.chapter_index);
+                        self.view = View::Toc { selected: next_sel };
+                        self.persist_state();
+                        Some(RefreshMode::Fast)
+                    }
+                    _ => None,
+                }
+            }
+            View::Search {
+                ref hits,
+                selected,
+                keyboard_open,
+                ..
+            } => {
+                let total = hits.len();
+                let per_page = ui::search_results_per_page(keyboard_open);
+                match cmd {
+                    AppCommand::Back | AppCommand::ToggleMenu => {
+                        self.open_toc_view();
+                        Some(RefreshMode::Full)
+                    }
+                    AppCommand::PageNext if total > 0 => {
+                        let next = (selected + per_page).min(total - 1);
+                        if let View::Search {
+                            ref mut selected, ..
+                        } = self.view
+                        {
+                            *selected = next;
+                        }
+                        Some(RefreshMode::Fast)
+                    }
+                    AppCommand::PagePrev if total > 0 => {
+                        let prev = selected.saturating_sub(per_page);
+                        if let View::Search {
+                            ref mut selected, ..
+                        } = self.view
+                        {
+                            *selected = prev;
+                        }
+                        Some(RefreshMode::Fast)
                     }
                     _ => None,
                 }
@@ -1977,9 +3390,7 @@ impl App {
                         Some(RefreshMode::Fast)
                     }
                     AppCommand::Back | AppCommand::ToggleMenu => {
-                        self.view = View::Toc {
-                            selected: self.chapter_index,
-                        };
+                        self.open_toc_view();
                         Some(RefreshMode::Full)
                     }
                     _ => None,
@@ -2125,9 +3536,28 @@ impl App {
                     Some(RefreshMode::Fast)
                 }
                 AppCommand::ToggleHaptic => {
-                    self.state.haptic_enabled = !self.state.haptic_enabled;
+                    let next = self.state.effective_haptic_strength().next();
+                    self.state.set_haptic_strength(next);
+                    self.pending_haptic_strength = Some(next);
                     self.persist_state();
                     Some(RefreshMode::Fast)
+                }
+                AppCommand::OpenWifi => {
+                    self.open_wifi_view(true);
+                    Some(RefreshMode::Full)
+                }
+                AppCommand::OpenSystemTools => {
+                    self.open_system_tools_view(true);
+                    Some(RefreshMode::Full)
+                }
+                AppCommand::ToggleEcoMode => {
+                    self.toggle_eco_mode();
+                    Some(RefreshMode::Fast)
+                }
+                AppCommand::ToggleLanguage => {
+                    self.state.ui_lang = self.state.ui_lang.toggle();
+                    self.persist_state();
+                    Some(RefreshMode::Full)
                 }
                 AppCommand::SetFrontlight(pct) => {
                     self.set_manual_frontlight(pct);
@@ -2208,9 +3638,7 @@ impl App {
                     Some(RefreshMode::Full)
                 }
                 AppCommand::OpenToc => {
-                    self.view = View::Toc {
-                        selected: self.chapter_index,
-                    };
+                    self.open_toc_view();
                     Some(RefreshMode::Full)
                 }
                 AppCommand::OpenHighlights => {
@@ -2309,7 +3737,9 @@ impl App {
                     None
                 }
                 AppCommand::ToggleHaptic => {
-                    self.state.haptic_enabled = !self.state.haptic_enabled;
+                    let next = self.state.effective_haptic_strength().next();
+                    self.state.set_haptic_strength(next);
+                    self.pending_haptic_strength = Some(next);
                     self.persist_state();
                     None
                 }
@@ -2392,9 +3822,7 @@ impl App {
                     Some(RefreshMode::Full)
                 }
                 AppCommand::OpenToc => {
-                    self.view = View::Toc {
-                        selected: self.chapter_index,
-                    };
+                    self.open_toc_view();
                     Some(RefreshMode::Full)
                 }
                 AppCommand::OpenHighlights => {
@@ -2450,6 +3878,24 @@ impl App {
         let mut canvas = match self.view {
             View::Home { selected } | View::ShelfActions { selected, .. } => {
                 let font_label = self.font.display_label().to_string();
+                let filtered = self.filtered_shelf_indices();
+                let thumbs: Vec<Option<(usize, usize, Vec<u8>)>> = if self.state.shelf_grid {
+                    let entries: Vec<(String, PathBuf)> = filtered
+                        .iter()
+                        .map(|&i| {
+                            (
+                                self.shelf_books[i].book_id.clone(),
+                                self.shelf_books[i].path.clone(),
+                            )
+                        })
+                        .collect();
+                    entries
+                        .into_iter()
+                        .map(|(bid, path)| self.cached_shelf_thumb(&bid, &path))
+                        .collect()
+                } else {
+                    vec![None; filtered.len()]
+                };
                 let progress = |id: &str, hint| {
                     if id == self.book_id {
                         self.state
@@ -2460,43 +3906,94 @@ impl App {
                         book_progress_pct(&self.state, id, hint)
                     }
                 };
-                let mut shelf_rows = Vec::with_capacity(1 + self.shelf_books.len());
-                for entry in &self.shelf_books {
+                let mut shelf_rows = Vec::with_capacity(1 + filtered.len());
+                for (pos, &idx) in filtered.iter().enumerate() {
+                    let entry = &self.shelf_books[idx];
+                    let finished = self
+                        .state
+                        .progress
+                        .get(&entry.book_id)
+                        .is_some_and(|p| p.finished);
                     shelf_rows.push(HomeShelfRow {
                         title: entry.title.clone(),
                         author: entry.author.clone(),
                         format: entry.format.clone(),
                         progress_pct: progress(&entry.book_id, entry.chapters_hint),
+                        finished,
+                        cover_thumb: thumbs[pos].clone(),
                     });
                 }
+                let lang = self.state.ui_lang;
                 shelf_rows.push(HomeShelfRow {
-                    title: "素笺 · 试读样章".to_string(),
-                    author: Some("Folio 排版示范".to_string()),
-                    format: "内置样章".to_string(),
+                    title: crate::storage::tr(lang, "素笺 · 试读样章", "Folio · Sample Book")
+                        .to_string(),
+                    author: Some(
+                        crate::storage::tr(lang, "Folio 排版示范", "Typesetting Demo").to_string(),
+                    ),
+                    format: crate::storage::tr(lang, "内置样章", "Sample").to_string(),
                     progress_pct: progress("demo", 3),
+                    finished: self.state.progress.get("demo").is_some_and(|p| p.finished),
+                    cover_thumb: None,
                 });
                 let shelf_page = home_shelf_page(selected);
                 let shelf_total_pages = self.home_total_pages();
                 let stats_summary = self
                     .state
                     .reading_stats
-                    .summary_line(crate::storage::current_day_id());
+                    .summary_line_for(crate::storage::current_day_id(), lang);
+                let folders = self.shelf_folders();
+                let folder_label = if folders.is_empty() {
+                    None
+                } else {
+                    Some(self.shelf_folder.as_deref().unwrap_or(crate::storage::tr(
+                        lang,
+                        "全部目录",
+                        "All Folders",
+                    )))
+                };
+                let action_detail = match self.view {
+                    View::ShelfActions { selected, .. } => selected
+                        .checked_sub(1)
+                        .and_then(|i| self.shelf_books.get(i))
+                        .map(|entry| {
+                            let finished = self
+                                .state
+                                .progress
+                                .get(&entry.book_id)
+                                .is_some_and(|p| p.finished);
+                            ui::ShelfBookDetail {
+                                title: &entry.title,
+                                author: entry.author.as_deref(),
+                                format: &entry.format,
+                                folder: entry.folder.as_deref(),
+                                chapters: entry.chapters_hint,
+                                progress_pct: progress(&entry.book_id, entry.chapters_hint),
+                                finished,
+                            }
+                        }),
+                    _ => None,
+                };
                 let ctx = HomeContext {
+                    lang,
                     recent_title: &self.book.title,
                     recent_chapter: &self.book.chapters[self.chapter_index].title,
                     recent_pct: progress(&self.book_id, self.book.chapters.len())
                         .unwrap_or_default(),
                     cover_thumb: self.cover_thumb.as_ref(),
                     shelf_rows: &shelf_rows,
-                    sort_label: self.state.shelf_sort.label(),
+                    sort_label: self.state.shelf_sort.label_for(lang),
+                    filter_label: self.state.shelf_filter.label_for(lang),
+                    folder_label,
+                    grid_mode: self.state.shelf_grid,
                     action: match self.view {
                         View::ShelfActions { action, .. } => Some(action),
                         _ => None,
                     },
+                    action_detail,
                     shelf_page,
                     shelf_total_pages,
                     selected,
-                    preset_label: self.preset.label(),
+                    preset_label: self.preset.label_for(lang),
                     font_label: &font_label,
                     inverted: self.state.inverted,
                     device_status: self.device_status,
@@ -2507,31 +4004,69 @@ impl App {
                 };
                 ui::render_home(&ctx, &mut self.font)
             }
-            View::Toc { selected } => ui::render_toc(
-                &self.book,
-                self.chapter_index,
+            View::Toc { selected } => {
+                let visible = self.visible_toc_rows();
+                ui::render_toc_lang(
+                    &self.book,
+                    self.chapter_index,
+                    selected,
+                    self.progress_pct(),
+                    &visible,
+                    &self.toc_collapsed,
+                    self.state.toc_hide_aux,
+                    self.state.ui_lang,
+                    &mut self.font,
+                )
+            }
+            View::TocJump { ref digits } => {
+                ui::render_toc_jump_lang(&self.book, digits, self.state.ui_lang, &mut self.font)
+            }
+            View::Search {
+                ref query,
+                ref keywords,
+                ref hits,
                 selected,
-                self.progress_pct(),
-                &mut self.font,
-            ),
-            View::TocJump { ref digits } => ui::render_toc_jump(&self.book, digits, &mut self.font),
+                keyboard_open,
+            } => {
+                let ctx = ui::SearchContext {
+                    lang: self.state.ui_lang,
+                    book_title: &self.book.title,
+                    query,
+                    keywords,
+                    hits,
+                    selected,
+                    keyboard_open,
+                };
+                ui::render_search(&ctx, &mut self.font)
+            }
             View::FontPicker { selected } => {
                 let current_label = self.font.display_label().to_string();
+                let lang = self.state.ui_lang;
+                let localized: Vec<(String, &'static str)> = self
+                    .available_fonts
+                    .iter()
+                    .map(|e| crate::font::friendly_font_meta_for(&e.id, lang))
+                    .collect();
                 let rows: Vec<ui::FontPickerRow<'_>> = self
                     .available_fonts
                     .iter()
-                    .map(|e| ui::FontPickerRow {
-                        label: &e.label,
-                        style_hint: &e.style_hint,
-                        source_tag: if e.is_local {
-                            "本地字体"
+                    .zip(localized.iter())
+                    .map(|(e, (loc_name, loc_hint))| ui::FontPickerRow {
+                        label: if lang.is_en() {
+                            loc_name.as_str()
                         } else {
-                            "系统内置"
+                            e.label.as_str()
+                        },
+                        style_hint: loc_hint,
+                        source_tag: if e.is_local {
+                            crate::storage::tr(lang, "本地字体", "Local")
+                        } else {
+                            crate::storage::tr(lang, "系统内置", "Built-in")
                         },
                         is_current: e.label == current_label,
                     })
                     .collect();
-                ui::render_font_picker(&rows, &current_label, selected, &mut self.font)
+                ui::render_font_picker_lang(&rows, &current_label, selected, lang, &mut self.font)
             }
             View::Dictionary {
                 ref terms,
@@ -2540,6 +4075,7 @@ impl App {
                 has_dicts,
             } => {
                 let ctx = ui::DictContext {
+                    lang: self.state.ui_lang,
                     terms,
                     selected_term: selected,
                     hits,
@@ -2547,13 +4083,27 @@ impl App {
                 };
                 ui::render_dictionary(&ctx, &mut self.font)
             }
-            View::Highlights { selected, .. } => ui::render_highlights(
-                self.highlights_tab,
-                &self.state.highlights,
-                &self.state.bookmarks,
-                selected,
-                &mut self.font,
-            ),
+            View::Highlights { selected, .. } => {
+                let h_list: Vec<_> = self
+                    .visible_highlight_indices()
+                    .into_iter()
+                    .map(|i| self.state.highlights[i].clone())
+                    .collect();
+                let b_list: Vec<_> = self
+                    .visible_bookmark_indices()
+                    .into_iter()
+                    .map(|i| self.state.bookmarks[i].clone())
+                    .collect();
+                ui::render_highlights_lang(
+                    self.highlights_tab,
+                    &h_list,
+                    &b_list,
+                    selected,
+                    self.state.highlights_current_book_only,
+                    self.state.ui_lang,
+                    &mut self.font,
+                )
+            }
             View::Files {
                 tab,
                 selected,
@@ -2608,6 +4158,7 @@ impl App {
                     })
                     .collect();
                 let ctx = ui::FilesContext {
+                    lang: self.state.ui_lang,
                     tab,
                     tab_counts,
                     total_size_label: &total_size_label,
@@ -2621,9 +4172,115 @@ impl App {
                 ui::render_files(&ctx, &mut self.font)
             }
             View::Standby { .. } => self.render_standby(),
+            View::ImageZoom {
+                block_index,
+                rotated,
+            } => {
+                let block = self.book.chapters[self.chapter_index]
+                    .blocks
+                    .get(block_index);
+                if let Some(crate::book::TextBlock::Image {
+                    source,
+                    is_jpeg,
+                    caption,
+                    alt,
+                    ..
+                }) = block
+                {
+                    let cap = caption.as_deref().or(alt.as_deref());
+                    ui::render_image_zoom(
+                        source,
+                        *is_jpeg,
+                        cap,
+                        rotated,
+                        self.state.ui_lang,
+                        &mut self.font,
+                    )
+                } else {
+                    self.render_reader_page()
+                }
+            }
+            View::ShelfSearch {
+                ref query,
+                selected,
+            } => {
+                let indices = self.shelf_search_indices(query);
+                let rows: Vec<ui::ShelfSearchRow<'_>> = indices
+                    .iter()
+                    .map(|&i| {
+                        let b = &self.shelf_books[i];
+                        ui::ShelfSearchRow {
+                            title: &b.title,
+                            author: b.author.as_deref(),
+                            format: &b.format,
+                            folder: b.folder.as_deref(),
+                        }
+                    })
+                    .collect();
+                ui::render_shelf_search(query, &rows, selected, self.state.ui_lang, &mut self.font)
+            }
             View::ConfirmHandoff {
                 ref script_path, ..
-            } => ui::render_handoff_confirm(script_path.as_deref(), &mut self.font),
+            } => ui::render_handoff_confirm_lang(
+                script_path.as_deref(),
+                self.state.ui_lang,
+                &mut self.font,
+            ),
+            View::Wifi {
+                ref networks,
+                selected,
+                ref password_target,
+                ref password,
+                show_password,
+                shift,
+                symbols,
+                ref status_msg,
+                ..
+            } => {
+                let ctx = ui::WifiContext {
+                    lang: self.state.ui_lang,
+                    wifi: &self.wifi_status,
+                    auto_wifi_off: self.state.auto_wifi_off,
+                    networks,
+                    selected,
+                    password_target: password_target.as_deref(),
+                    password,
+                    show_password,
+                    shift,
+                    symbols,
+                    status_msg: status_msg.as_deref(),
+                };
+                ui::render_wifi(&ctx, &mut self.font)
+            }
+            View::SystemTools {
+                confirm_reboot,
+                ref status_msg,
+                cache_files,
+                cache_bytes,
+                free_mb,
+                ..
+            } => {
+                let ctx = ui::SystemToolsContext {
+                    lang: self.state.ui_lang,
+                    device_status: self.device_status,
+                    wifi: &self.wifi_status,
+                    eco_mode: self.state.eco_mode,
+                    auto_wifi_off: self.state.auto_wifi_off,
+                    pagepress_locked: self.state.pagepress_locked,
+                    pagepress_sensitivity: self.state.pagepress_sensitivity,
+                    haptic_strength: self.state.effective_haptic_strength(),
+                    tz_offset_mins: crate::storage::effective_tz_offset_mins(),
+                    clock_hm: crate::storage::current_local_hm(),
+                    standby_mode_label: self.state.standby_mode.label_for(self.state.ui_lang),
+                    cache_files,
+                    cache_bytes,
+                    free_mb,
+                    book_count: self.shelf_books.len(),
+                    confirm_reboot,
+                    status_msg: status_msg.as_deref(),
+                };
+                ui::render_system_tools(&ctx, &mut self.font)
+            }
             View::Transfer { .. } => {
                 let (url, received, error_msg) = match &self.transfer_server {
                     Some(srv) => (srv.url().to_string(), srv.received(), None),
@@ -2634,6 +4291,7 @@ impl App {
                     ),
                 };
                 let ctx = TransferContext {
+                    lang: self.state.ui_lang,
                     url: &url,
                     received: &received,
                     error_msg,
@@ -2645,11 +4303,53 @@ impl App {
                 let config = self.effective_config();
                 let mut page_canvas = self.render_reader_page();
                 if let View::SelectParagraph { selected } = self.view {
-                    ui::render_selection(
+                    let lang = self.state.ui_lang;
+                    let (sent_lbl, sent_prev) = self.pages[self.page_index]
+                        .paragraphs
+                        .get(selected)
+                        .and_then(|r| {
+                            self.book.chapters[self.chapter_index]
+                                .blocks
+                                .get(r.block_index)
+                                .and_then(|b| b.plain_text())
+                        })
+                        .map(|text| {
+                            let sents = layout::split_sentences(&text);
+                            if sents.len() <= 1 {
+                                (None, None)
+                            } else if let Some(idx) =
+                                self.select_sentence.filter(|&i| i < sents.len())
+                            {
+                                let lbl = match lang {
+                                    crate::storage::UiLang::Zh => {
+                                        format!("句 {}/{} ↻", idx + 1, sents.len())
+                                    }
+                                    crate::storage::UiLang::En => {
+                                        format!("Sent {}/{} ↻", idx + 1, sents.len())
+                                    }
+                                };
+                                (Some(lbl), Some(sents[idx].clone()))
+                            } else {
+                                let lbl = match lang {
+                                    crate::storage::UiLang::Zh => {
+                                        format!("整段 · 共{}句", sents.len())
+                                    }
+                                    crate::storage::UiLang::En => {
+                                        format!("Full · {} sents", sents.len())
+                                    }
+                                };
+                                (Some(lbl), None)
+                            }
+                        })
+                        .unwrap_or((None, None));
+                    ui::render_selection_full(
                         &mut page_canvas,
                         &self.pages[self.page_index],
                         selected,
                         config.margin_x,
+                        lang,
+                        sent_lbl.as_deref(),
+                        sent_prev.as_deref(),
                         &mut self.font,
                     );
                 }
@@ -2672,7 +4372,10 @@ impl App {
                         } else {
                             (0, 0)
                         };
+                    let lang = self.state.ui_lang;
+                    let haptic_strength = self.state.effective_haptic_strength();
                     let menu = MenuOverlay {
+                        lang,
                         tab: self.menu_tab,
                         selected: menu_selected,
                         clock_hm: crate::storage::current_local_hm(),
@@ -2685,28 +4388,34 @@ impl App {
                         can_jump_back: self.can_jump_back(),
                         highlight_count: self.state.highlights.len(),
                         bookmark_count: self.state.bookmarks.len(),
-                        preset_label: self.preset.label(),
+                        preset_label: self.preset.label_for(lang),
                         font_size_px: config.font_size.round() as u16,
                         font_label: &font_label,
                         line_height_ratio: config.line_height_ratio,
-                        page_margin: self.state.page_margin.label(),
+                        page_margin: self.state.page_margin.label_for(lang),
                         ink_gamma: config.ink_gamma,
                         inverted: self.state.inverted,
                         landscape: self.state.landscape,
+                        comic_split_spreads: self.state.comic_split_spreads,
+                        manga_rtl: self.state.manga_rtl,
+                        footer_tap_cycles: self.state.footer_tap_cycles,
                         full_refresh_every: self.state.full_refresh_every,
                         partial_waveform_label: self.state.partial_waveform.short_label(),
-                        page_turn_anim_label: self.state.page_turn_anim.label(),
+                        page_turn_anim_label: self.state.page_turn_anim.label_for(lang),
                         tap_zone_mode: self.state.tap_zone_mode,
                         left_handed: self.state.left_handed,
                         edge_brightness: self.state.edge_brightness,
                         auto_crop_margins: self.state.auto_crop_margins,
-                        haptic_enabled: self.state.haptic_enabled,
-                        footer_mode_label: self.state.footer_mode.label(),
-                        standby_mode_label: self.state.standby_mode.label(),
+                        haptic_strength_label: haptic_strength.label_for(lang),
+                        haptic_enabled: haptic_strength.is_enabled(),
+                        eco_mode: self.state.eco_mode,
+                        footer_mode_label: self.state.footer_mode.label_for(lang),
+                        standby_mode_label: self.state.standby_mode.label_for(lang),
                         auto_frontlight: self.effective_auto_frontlight(),
                         idle_standby_secs: self.state.idle_standby_secs,
                         auto_wifi_off: self.state.auto_wifi_off,
                         wifi_enabled: self.device_status.wifi_enabled,
+                        wifi_ssid: self.wifi_status.ssid.as_deref(),
                         device_status: self.device_status,
                         today_mins,
                         today_pages,
@@ -2737,9 +4446,114 @@ impl App {
     }
 
     pub fn home_total_pages(&self) -> usize {
-        (1 + self.shelf_books.len())
+        (1 + self.filtered_shelf_indices().len())
             .div_ceil(HOME_SHELF_PAGE_SIZE)
             .max(1)
+    }
+
+    fn shelf_folders(&self) -> Vec<String> {
+        let mut folders: Vec<String> = self
+            .shelf_books
+            .iter()
+            .filter_map(|b| b.folder.clone())
+            .collect();
+        folders.sort();
+        folders.dedup();
+        folders
+    }
+
+    fn shelf_search_indices(&self, query: &str) -> Vec<usize> {
+        let q = query.trim().to_ascii_lowercase();
+        self.shelf_books
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| {
+                q.is_empty()
+                    || b.title.to_ascii_lowercase().contains(&q)
+                    || b.format.to_ascii_lowercase().contains(&q)
+                    || b.author
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains(&q))
+                    || b.folder
+                        .as_deref()
+                        .is_some_and(|f| f.to_ascii_lowercase().contains(&q))
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn filtered_shelf_indices(&self) -> Vec<usize> {
+        self.shelf_books
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                if let Some(ref folder) = self.shelf_folder
+                    && e.folder.as_deref() != Some(folder.as_str())
+                {
+                    return false;
+                }
+                let pct = if e.book_id == self.book_id {
+                    self.state
+                        .progress
+                        .contains_key(&e.book_id)
+                        .then(|| self.progress_pct())
+                } else {
+                    book_progress_pct(&self.state, &e.book_id, e.chapters_hint)
+                };
+                let finished = self
+                    .state
+                    .progress
+                    .get(&e.book_id)
+                    .is_some_and(|p| p.finished);
+                self.state
+                    .shelf_filter
+                    .matches_book(&e.format, pct, finished)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn visible_highlight_indices(&self) -> Vec<usize> {
+        self.state
+            .highlights
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| !self.state.highlights_current_book_only || h.book_id == self.book_id)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn visible_bookmark_indices(&self) -> Vec<usize> {
+        self.state
+            .bookmarks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !self.state.highlights_current_book_only || b.book_id == self.book_id)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn cached_shelf_thumb(
+        &mut self,
+        book_id: &str,
+        path: &Path,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        if let Some(hit) = self.shelf_thumbs.get(book_id) {
+            return hit.clone();
+        }
+        let thumb = if book_id == self.book_id {
+            self.cover_thumb.clone()
+        } else {
+            let cache_dir = self.base_dir.join("cache");
+            Book::from_file_cached(path, &cache_dir)
+                .ok()
+                .and_then(|b| build_cover_thumb(&b))
+        };
+        if self.shelf_thumbs.len() >= 24 {
+            self.shelf_thumbs.clear();
+        }
+        self.shelf_thumbs.insert(book_id.to_string(), thumb.clone());
+        thumb
     }
 
     pub fn can_jump_back(&self) -> bool {
@@ -2899,16 +4713,26 @@ impl App {
                 let ch_num = self.chapter_index + 1;
                 let ch_total = self.book.chapters.len().max(1);
                 let book_pct = self.progress_pct();
-                format!("第 {ch_num}/{ch_total} 章 · 全书 {book_pct}%")
+                match self.state.ui_lang {
+                    crate::storage::UiLang::Zh => {
+                        format!("第 {ch_num}/{ch_total} 章 · 全书 {book_pct}%")
+                    }
+                    crate::storage::UiLang::En => {
+                        format!("Ch {ch_num}/{ch_total} · {book_pct}%")
+                    }
+                }
             }
             FooterMode::TimeRemaining => {
                 let mins = self.chapter_remaining_mins();
-                format!("本章约剩 {mins} 分钟 · {pct}%")
+                match self.state.ui_lang {
+                    crate::storage::UiLang::Zh => format!("本章约剩 {mins} 分钟 · {pct}%"),
+                    crate::storage::UiLang::En => format!("~{mins}m left · {pct}%"),
+                }
             }
             FooterMode::BatteryStatus => match self.device_status.battery_pct {
                 Some(bat) => {
                     let bolt = if self.device_status.charging {
-                        "充电 "
+                        crate::storage::tr(self.state.ui_lang, "充电 ", "Chg ")
                     } else {
                         ""
                     };
@@ -2921,20 +4745,29 @@ impl App {
                 let ch_num = self.chapter_index + 1;
                 let ch_total = self.book.chapters.len().max(1);
                 let book_pct = self.progress_pct();
-                match self.device_status.battery_pct {
-                    Some(bat) => {
+                match (self.state.ui_lang, self.device_status.battery_pct) {
+                    (crate::storage::UiLang::Zh, Some(bat)) => {
                         format!(
                             "第 {ch_num}/{ch_total} 章 · {book_pct}% · {hh:02}:{mm:02} · {bat}%"
                         )
                     }
-                    None => format!("第 {ch_num}/{ch_total} 章 · {book_pct}% · {hh:02}:{mm:02}"),
+                    (crate::storage::UiLang::Zh, None) => {
+                        format!("第 {ch_num}/{ch_total} 章 · {book_pct}% · {hh:02}:{mm:02}")
+                    }
+                    (crate::storage::UiLang::En, Some(bat)) => {
+                        format!("Ch {ch_num}/{ch_total} · {book_pct}% · {hh:02}:{mm:02} · {bat}%")
+                    }
+                    (crate::storage::UiLang::En, None) => {
+                        format!("Ch {ch_num}/{ch_total} · {book_pct}% · {hh:02}:{mm:02}")
+                    }
                 }
             }
         };
+        let header_ch = self.book.display_chapter_title(self.chapter_index);
         layout::render_page(
             &mut page_canvas,
             &self.book.title,
-            &self.book.chapters[self.chapter_index].title,
+            &header_ch,
             &self.pages[self.page_index],
             self.page_index,
             self.pages.len(),
@@ -2946,14 +4779,45 @@ impl App {
         if self.is_current_page_bookmarked() {
             ui::draw_dog_ear_bookmark(&mut page_canvas);
         }
+        // Subtle vertical pencil margin bar for paragraphs already highlighted in this chapter.
+        let ch_highlights: Vec<&crate::storage::Highlight> = self
+            .state
+            .highlights
+            .iter()
+            .filter(|h| h.book_id == self.book_id && h.chapter_index == self.chapter_index)
+            .collect();
+        if !ch_highlights.is_empty() {
+            for region in &self.pages[self.page_index].paragraphs {
+                let matched = ch_highlights.iter().any(|h| {
+                    h.block_index == Some(region.block_index)
+                        || (h.block_index.is_none()
+                            && self.book.chapters[self.chapter_index]
+                                .blocks
+                                .get(region.block_index)
+                                .and_then(|b| b.plain_text())
+                                .is_some_and(|t| t.contains(&h.excerpt)))
+                });
+                if matched {
+                    layout::draw_highlight_margin_bar(
+                        &mut page_canvas,
+                        config.margin_x,
+                        region.top,
+                        region.bottom,
+                    );
+                }
+            }
+        }
         page_canvas
     }
 
     fn render_standby(&mut self) -> GrayCanvas {
         match self.state.standby_mode {
-            StandbyMode::Cover => {
-                render_book_cover_screensaver(&self.book, self.progress_pct(), &mut self.font)
-            }
+            StandbyMode::Cover => crate::screensaver::render_book_cover_screensaver_lang(
+                &self.book,
+                self.progress_pct(),
+                self.state.ui_lang,
+                &mut self.font,
+            ),
             StandbyMode::Wallpaper => {
                 let candidate = self
                     .state
@@ -3000,25 +4864,27 @@ impl App {
             })
             .unwrap_or_else(|| {
                 if let Some(h) = self.state.highlights.last() {
-                    let mut c = StandbyCard::default_for_reading(
+                    let mut c = StandbyCard::default_for_reading_lang(
                         Some(&self.book.title),
                         Some(self.progress_pct()),
+                        self.state.ui_lang,
                     );
                     c.quote = h.excerpt.clone();
                     c.source = format!("{} · {}", h.book_title, h.chapter_title);
                     c
                 } else {
-                    StandbyCard::default_for_reading(
+                    StandbyCard::default_for_reading_lang(
                         Some(&self.book.title),
                         Some(self.progress_pct()),
+                        self.state.ui_lang,
                     )
                 }
             });
         card.stats_line = self
             .state
             .reading_stats
-            .summary_line(crate::storage::current_day_id());
-        render_standby_dashboard(&card, &mut self.font)
+            .summary_line_for(crate::storage::current_day_id(), self.state.ui_lang);
+        crate::screensaver::render_standby_dashboard_lang(&card, self.state.ui_lang, &mut self.font)
     }
 
     fn apply_shelf_action(&mut self, selected: usize, action: ui::ShelfAction) {
@@ -3618,6 +5484,15 @@ impl App {
 
     fn load_book(&mut self, book: Book, book_id: String) {
         let saved = self.state.progress.get(&book_id).cloned();
+        let book_id_lower = book_id.to_ascii_lowercase();
+        let is_comic = book_id_lower.ends_with(".cbz")
+            || (!book.chapters.is_empty()
+                && book.chapters.iter().all(|c| {
+                    c.blocks.len() == 1
+                        && matches!(c.blocks[0], crate::book::TextBlock::Image { .. })
+                }));
+        let is_reflow_pdf = book_id_lower.ends_with(".pdf") && !is_comic;
+
         self.cover_thumb = build_cover_thumb(&book);
         self.chapter_cache.clear();
         self.jump_history.clear();
@@ -3625,6 +5500,28 @@ impl App {
         self.book_id = book_id;
         if let Some(land) = saved.as_ref().and_then(|p| p.landscape) {
             self.state.landscape = land;
+        }
+        // Per-book reading profile isolation: never leak manga RTL into novels/papers.
+        self.state.manga_rtl = saved.as_ref().and_then(|p| p.manga_rtl).unwrap_or(false);
+        self.state.comic_split_spreads = saved
+            .as_ref()
+            .and_then(|p| p.comic_split_spreads)
+            .unwrap_or(true);
+        self.state.auto_crop_margins = saved
+            .as_ref()
+            .and_then(|p| p.auto_crop_margins)
+            .unwrap_or(true);
+        if let Some(p_name) = saved.as_ref().and_then(|p| p.preset.as_deref()) {
+            if let Some(preset) = TypographyPreset::from_name(p_name) {
+                self.preset = preset;
+                self.state.preset = p_name.to_string();
+            }
+        } else if saved.is_none() && is_reflow_pdf {
+            self.preset = TypographyPreset::Crisp;
+            self.state.preset = "crisp".to_string();
+        }
+        if let Some(delta) = saved.as_ref().and_then(|p| p.font_size_delta) {
+            self.state.font_size_delta = delta;
         }
         let ch = saved
             .as_ref()
@@ -3636,6 +5533,7 @@ impl App {
         self.pages = self.paginate_chapter_cached(ch);
         self.page_index = pg.min(self.pages.len().saturating_sub(1));
         self.pending_turn_anim = None;
+        self.init_toc_collapse_defaults();
     }
 
     pub fn take_page_turn_anim(
@@ -3717,7 +5615,7 @@ impl App {
             .saturating_add(delta)
             .clamp(-6, 12);
         self.repaginate_preserving_ratio();
-        self.persist_state();
+        self.persist_progress();
     }
 
     fn cycle_preset(&mut self) {
@@ -3734,7 +5632,7 @@ impl App {
         .to_string();
         self.state.font_size_delta = 0;
         self.repaginate_preserving_ratio();
-        self.persist_state();
+        self.persist_progress();
     }
 
     fn open_font_picker(&mut self) {
@@ -3809,8 +5707,20 @@ impl App {
             self.pages.len(),
             self.book.chapters.len(),
         );
-        self.state
-            .set_book_landscape(&self.book_id, self.state.landscape);
+        let preset_name = match self.preset {
+            TypographyPreset::Classic => "classic",
+            TypographyPreset::Crisp => "crisp",
+            TypographyPreset::Large => "large",
+        };
+        self.state.save_book_profile(
+            &self.book_id,
+            self.state.landscape,
+            self.state.manga_rtl,
+            self.state.comic_split_spreads,
+            self.state.auto_crop_margins,
+            preset_name,
+            self.state.font_size_delta,
+        );
         self.persist_state();
     }
 
@@ -3862,6 +5772,8 @@ fn effective_config(preset: TypographyPreset, state: &AppState) -> LayoutConfig 
         cfg.page_height = SCREEN_WIDTH;
     }
     cfg.auto_crop_margins = state.auto_crop_margins;
+    cfg.comic_split_spreads = state.comic_split_spreads;
+    cfg.manga_rtl = state.manga_rtl;
     cfg
 }
 
@@ -4106,6 +6018,7 @@ mod tests {
                 author: Some("作者".to_string()),
                 chapters_hint: 2,
                 format: "TXT".to_string(),
+                folder: None,
                 read_only: false,
             })
             .collect();
@@ -4429,13 +6342,24 @@ mod tests {
         );
         assert_eq!(app.state.idle_standby_secs, 900);
 
-        // Row 2 right pill: auto Wi-Fi off
-        app.handle_tap(800, ui::MENU_CTRL_Y + 2 * ui::MENU_ROW_H + 40);
+        // Row 2 3-pill layout: col 0 = Wi-Fi Manager, col 1 = Eco Mode, col 2 = Language
+        let left_x = ui::MENU_PAD_X;
+        let right_edge = SCREEN_WIDTH - ui::MENU_PAD_X;
+        let col_gap = 14usize;
+        let col_w = (right_edge - left_x - col_gap * 2) / 3;
+        app.handle_tap(
+            left_x + col_w + col_gap + col_w / 2,
+            ui::MENU_CTRL_Y + 2 * ui::MENU_ROW_H + 40,
+        );
+        assert!(app.state.eco_mode);
         assert!(app.state.auto_wifi_off);
         assert_eq!(app.take_pending_wifi_enabled(), Some(false));
 
-        // Row 3 right pill: deep sleep now
-        app.handle_tap(800, ui::MENU_CTRL_Y + 3 * ui::MENU_ROW_H + 40);
+        // Row 3 col 2 (right pill): deep sleep now
+        app.handle_tap(
+            left_x + (col_w + col_gap) * 2 + col_w / 2,
+            ui::MENU_CTRL_Y + 3 * ui::MENU_ROW_H + 40,
+        );
         assert!(matches!(app.view, View::Standby { .. }));
         assert!(app.take_pending_system_suspend());
     }
@@ -5324,5 +7248,992 @@ mod tests {
         assert!(matches!(app.view, View::Toc { selected: 0 }));
 
         let _ = std::fs::remove_dir_all(app.base_dir);
+    }
+
+    #[test]
+    fn anthology_toc_collapses_expands_and_updates_reader_header() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let mk = |title: &str, level: u8| crate::book::Chapter {
+            title: title.to_string(),
+            toc_level: level,
+            blocks: vec![crate::book::TextBlock::Paragraph(vec![
+                crate::book::InlineSpan::plain("示例正文内容。"),
+            ])],
+            footnotes: std::collections::HashMap::new(),
+        };
+        let mut chapters = vec![mk("总目录", 0)];
+        for (book_name, count) in [
+            ("秘密", 4),
+            ("白夜行", 4),
+            ("解忧杂货店", 3),
+            ("嫌疑人X的献身", 3),
+            ("恶意", 3),
+            ("放学后", 3),
+        ] {
+            chapters.push(mk(book_name, 0));
+            for i in 1..=count {
+                chapters.push(mk(&i.to_string(), 1));
+            }
+        }
+        let book = Book {
+            title: "东野圭吾严选TOP10合集".into(),
+            author: Some("东野圭吾".into()),
+            chapters,
+            footnotes: std::collections::HashMap::new(),
+            cover: None,
+        };
+        app.load_book(book, "anthology_test".into());
+        assert!(app.book.has_toc_hierarchy());
+        // Sitting on chapter 0 (总目录) collapses all 6 books so every book is visible on page 1.
+        assert_eq!(app.visible_toc_rows().len(), 7);
+        assert_eq!(app.book.display_chapter_title(2), "秘密 · 1");
+
+        app.open_toc_view();
+        assert!(matches!(app.view, View::Toc { selected: 0 }));
+
+        if std::env::var("FOLIO_DUMP_TOC_PREVIEW").ok().as_deref() == Some("1") {
+            let collapsed_frame = app.render();
+            let _ = std::fs::write(
+                "/tmp/folio_toc_anthology_collapsed.png",
+                collapsed_frame.to_png_bytes().unwrap(),
+            );
+        }
+
+        // Tap right toggle pill on row 1 ("秘密") to expand its chapters.
+        let (row_y0, row_h) = ui::toc_row_metrics(true);
+        let toggle_x = SCREEN_WIDTH - HOME_MARGIN_X - ui::TOC_ROW_TOGGLE_W / 2;
+        assert_eq!(
+            app.handle_tap(toggle_x, row_y0 + row_h + row_h / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.visible_toc_rows().len(), 11);
+
+        if std::env::var("FOLIO_DUMP_TOC_PREVIEW").ok().as_deref() == Some("1") {
+            let expanded_frame = app.render();
+            let _ = std::fs::write(
+                "/tmp/folio_toc_anthology_expanded.png",
+                expanded_frame.to_png_bytes().unwrap(),
+            );
+        }
+
+        // Tap header "收起全卷" pill to collapse all sections again.
+        let fold = ui::toc_header_layout(true, app.book.toc_has_auxiliary_rows())
+            .fold_rect
+            .unwrap();
+        assert_eq!(
+            app.handle_tap(fold.0 + fold.2 / 2, fold.1 + fold.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.visible_toc_rows().len(), 7);
+
+        // Tap "展开全卷" pill to expand all 6 books at once.
+        assert_eq!(
+            app.handle_tap(fold.0 + fold.2 / 2, fold.1 + fold.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.visible_toc_rows().len(), app.book.chapters.len());
+
+        // Tapping left side of book row 1 ("秘密") jumps directly to chapter 1 ("秘密").
+        assert_eq!(
+            app.handle_tap(HOME_MARGIN_X + 120, row_y0 + row_h + row_h / 2),
+            Some(RefreshMode::Full)
+        );
+        assert_eq!(app.chapter_index, 1);
+        assert!(matches!(app.view, View::Reader { .. }));
+    }
+
+    #[test]
+    fn literary_anthology_renders_2line_previews_and_section_summaries() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let mk = |title: &str, level: u8, prose: &str| crate::book::Chapter {
+            title: title.to_string(),
+            toc_level: level,
+            blocks: vec![crate::book::TextBlock::Paragraph(vec![
+                crate::book::InlineSpan::plain(prose),
+            ])],
+            footnotes: std::collections::HashMap::new(),
+        };
+        let chapters = vec![
+            mk("第一辑", 0, "中篇精选导读。"),
+            mk("小鲍庄", 0, "这天清晨，小鲍庄下了一场透雨，河水泛着青光。"),
+            mk("一", 1, "捞渣在河堤边捡回一只漂来的木匣子。"),
+            mk("二", 1, "村里老人们围坐在晒谷场商议开春的水渠。"),
+            mk("三", 1, "雨停以后，麦苗一夜之间拔高了半寸。"),
+            mk("叔叔的故事", 0, "那是八十年代初一个格外安静的秋夜。"),
+            mk("一", 1, "叔叔从乡下回城的那天没有下雨，风里带着桂花香。"),
+            mk("二", 1, "弄堂里的煤炉升起了淡蓝色烟雾，收音机放着越剧。"),
+            mk("第二辑", 0, "短篇精选导读。"),
+            mk("逐鹿中街", 0, "冬天来临之前，街角的铺子重新刷了一遍漆。"),
+            mk("岗上的世纪", 0, "北方的草场在夕阳下显得格外辽阔。"),
+        ];
+        let book = Book {
+            title: "王安忆作品精选集".into(),
+            author: Some("王安忆".into()),
+            chapters,
+            footnotes: std::collections::HashMap::new(),
+            cover: None,
+        };
+        app.load_book(book, "wang_anyi_demo".into());
+        app.open_toc_view();
+
+        assert_eq!(
+            app.book.toc_row_subtitle(2).as_deref(),
+            Some("捞渣在河堤边捡回一只漂来的木匣子。")
+        );
+        assert_eq!(app.book.display_chapter_title(2), "小鲍庄 · 一");
+
+        if std::env::var("FOLIO_DUMP_TOC_PREVIEW").ok().as_deref() == Some("1") {
+            let expanded = app.render();
+            let _ = std::fs::write(
+                "/tmp/folio_toc_literary_expanded.png",
+                expanded.to_png_bytes().unwrap(),
+            );
+            // Collapse all sections to inspect overview too.
+            let next_sel = app.toggle_all_toc_sections(0);
+            app.view = View::Toc { selected: next_sel };
+            let collapsed = app.render();
+            let _ = std::fs::write(
+                "/tmp/folio_toc_literary_collapsed.png",
+                collapsed.to_png_bytes().unwrap(),
+            );
+        }
+    }
+
+    #[test]
+    fn toc_and_subview_mistouch_guards_and_intuitive_collapse() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let mk = |title: &str, toc_level: u8, body: &str| crate::book::Chapter {
+            title: title.to_string(),
+            toc_level,
+            blocks: vec![crate::book::TextBlock::Paragraph(vec![
+                crate::book::InlineSpan::plain(body),
+            ])],
+            footnotes: std::collections::HashMap::new(),
+        };
+        let book = Book {
+            title: "合集测试".into(),
+            author: None,
+            chapters: vec![
+                mk("总目录", 0, "合集说明。"),
+                mk("秘密", 0, "秘密封面。"),
+                mk("1", 1, "没有任何预感。"),
+                mk("2", 1, "雪道漫长。"),
+                mk("白夜行", 0, "白夜行封面。"),
+                mk("1", 1, "一九七三年。"),
+                mk("2", 1, "旧大楼。"),
+                mk("恶意", 0, "恶意封面。"),
+                mk("1", 1, "手记开始。"),
+                mk("2", 1, "继续追查。"),
+                mk("放学后", 0, "放学后封面。"),
+                mk("1", 1, "弓道部。"),
+            ],
+            footnotes: std::collections::HashMap::new(),
+            cover: None,
+        };
+        app.load_book(book, "mistouch_demo".into());
+        app.open_toc_view();
+
+        // 1. Tapping bottom-left stats, margins, or empty space in TOC never exits TOC.
+        assert_eq!(app.handle_tap(80, SCREEN_HEIGHT - 60), None);
+        assert_eq!(app.handle_tap(20, 400), None);
+        assert_eq!(app.handle_tap(400, ui::TOC_SCRUB_Y - 10), None);
+        assert!(matches!(app.view, View::Toc { .. }));
+
+        // 2. Tapping the middle title of a COLLAPSED book row expands it instead of exiting.
+        let (row_y0, row_h) = ui::toc_row_metrics(true);
+        let row1_y = row_y0 + row_h + row_h / 2;
+        assert_eq!(
+            app.handle_tap(HOME_MARGIN_X + 200, row1_y),
+            Some(RefreshMode::Fast)
+        );
+        assert!(matches!(app.view, View::Toc { .. }));
+        assert!(!app.toc_collapsed.contains(&1));
+
+        // 3. Tapping the left ▾ arrow of an EXPANDED book row collapses it back.
+        assert_eq!(
+            app.handle_tap(HOME_MARGIN_X + 28, row1_y),
+            Some(RefreshMode::Fast)
+        );
+        assert!(app.toc_collapsed.contains(&1));
+
+        // 4. Re-expand via middle tap, then tap middle title again -> jumps into that book.
+        assert_eq!(
+            app.handle_tap(HOME_MARGIN_X + 200, row1_y),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(
+            app.handle_tap(HOME_MARGIN_X + 200, row1_y),
+            Some(RefreshMode::Full)
+        );
+        assert_eq!(app.chapter_index, 1);
+        assert!(matches!(app.view, View::Reader { .. }));
+
+        // 5. Sticky breadcrumb bar collapses the current volume back to overview.
+        let mut long_chapters = vec![
+            mk("序言甲", 0, "a"),
+            mk("序言乙", 0, "b"),
+            mk("序言丙", 0, "c"),
+            mk("序言丁", 0, "d"),
+            mk("序言戊", 0, "e"),
+            mk("序言己", 0, "f"),
+            mk("序言庚", 0, "g"),
+            mk("序言辛", 0, "h"),
+            mk("总目录", 0, "合集说明。"),
+            mk("秘密", 0, "秘密封面。"),
+        ];
+        for n in 1..=6 {
+            long_chapters.push(mk(&n.to_string(), 1, "正文内容。"));
+        }
+        app.load_book(
+            Book {
+                title: "合集长页测试".into(),
+                author: None,
+                chapters: long_chapters,
+                footnotes: std::collections::HashMap::new(),
+                cover: None,
+            },
+            "mistouch_demo_2".into(),
+        );
+        app.chapter_index = 10; // 秘密 -> 1
+        app.open_toc_view();
+        let vis_now = app.visible_toc_rows();
+        let sec_pos = vis_now.iter().position(|&c| c == 9).unwrap();
+        let child_page_sel = (sec_pos / TOC_MAX_ROWS + 1) * TOC_MAX_ROWS;
+        app.view = View::Toc {
+            selected: child_page_sel,
+        };
+        assert!(app.book.toc_parent_of(vis_now[child_page_sel]).is_some());
+        assert_eq!(
+            app.handle_tap(400, ui::TOC_BREADCRUMB_Y + ui::TOC_BREADCRUMB_H / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert!(app.toc_collapsed.contains(&9));
+
+        // 6. Real bottom-right footer Back button exits TOC cleanly.
+        let (bx, bw) = ui::footer_back_rect();
+        assert_eq!(
+            app.handle_tap(bx + bw / 2, ui::FOOTER_BTN_Y + 20),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::Reader { .. }));
+
+        // 7. Subviews ignore bottom-left footer taps outside actual Back button.
+        app.view = View::TocJump {
+            digits: "12".into(),
+        };
+        assert_eq!(app.handle_tap(100, SCREEN_HEIGHT - 50), None);
+        assert!(matches!(app.view, View::TocJump { .. }));
+
+        app.view = View::Dictionary {
+            terms: vec!["测试".into()],
+            selected: 0,
+            hits: Vec::new(),
+            has_dicts: false,
+        };
+        assert_eq!(app.handle_tap(100, SCREEN_HEIGHT - 50), None);
+        assert!(matches!(app.view, View::Dictionary { .. }));
+
+        app.view = View::Highlights {
+            selected: 0,
+            return_to_home: false,
+        };
+        assert_eq!(app.handle_tap(100, SCREEN_HEIGHT - 50), None);
+        assert!(matches!(app.view, View::Highlights { .. }));
+
+        app.view = View::Files {
+            tab: ui::FileTab::Books,
+            selected: 0,
+            confirm_delete: false,
+            status_msg: None,
+        };
+        assert_eq!(app.handle_tap(SCREEN_WIDTH - 20, SCREEN_HEIGHT - 10), None);
+        assert!(matches!(app.view, View::Files { .. }));
+    }
+
+    #[test]
+    fn search_view_aux_filter_footer_lock_manga_rtl_and_modal_guards() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let mk = |title: &str, toc_level: u8, body: &str| crate::book::Chapter {
+            title: title.to_string(),
+            toc_level,
+            blocks: vec![crate::book::TextBlock::Paragraph(vec![
+                crate::book::InlineSpan::plain(body),
+            ])],
+            footnotes: std::collections::HashMap::new(),
+        };
+        let book = Book {
+            title: "Search Demo".into(),
+            author: None,
+            chapters: vec![
+                mk("Book One", 0, "Opening cover."),
+                mk("版权信息", 1, "Copyright notice."),
+                mk("Alpha", 1, "Rust and Kindle e-ink rendering."),
+                mk("Beta", 1, "Voyage PagePress haptic feedback."),
+                mk("封底", 1, "Back cover."),
+            ],
+            footnotes: std::collections::HashMap::new(),
+            cover: None,
+        };
+        app.load_book(book, "search_demo".into());
+
+        // 1. TOC aux filter hides 版权信息 and 封底 while keeping real chapters.
+        app.open_toc_view();
+        assert_eq!(app.visible_toc_rows().len(), 5);
+        let aux = ui::toc_header_layout(true, true).aux_rect.unwrap();
+        assert_eq!(
+            app.handle_tap(aux.0 + aux.2 / 2, aux.1 + aux.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert!(app.state.toc_hide_aux);
+        assert_eq!(app.visible_toc_rows().len(), 3);
+
+        // 2. Open Search from TOC [搜书], type "voyage", tap result -> jumps to Beta.
+        let srch = ui::toc_header_layout(true, true).search_rect;
+        assert_eq!(
+            app.handle_tap(srch.0 + srch.2 / 2, srch.1 + srch.3 / 2),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::Search { .. }));
+        let keywords = app.book.extract_search_keywords(8);
+        assert!(!keywords.is_empty());
+        // Tap keyword chip 0 triggers immediate search & hides keyboard.
+        let chip0 = ui::search_chip_rect(0);
+        assert_eq!(
+            app.handle_tap(chip0.0 + chip0.2 / 2, chip0.1 + chip0.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        if let View::Search {
+            ref query,
+            keyboard_open,
+            ..
+        } = app.view
+        {
+            assert_eq!(query, &keywords[0]);
+            assert!(!keyboard_open);
+        }
+        // Directly seed a search result for Beta and tap row 0 -> jumps to chapter 3.
+        app.view = View::Search {
+            query: "Voyage".into(),
+            keywords,
+            hits: app.book.search("Voyage", 10),
+            selected: 0,
+            keyboard_open: false,
+        };
+        assert_eq!(
+            app.handle_tap(HOME_MARGIN_X + 100, ui::SEARCH_RESULTS_Y + 40),
+            Some(RefreshMode::Full)
+        );
+        assert_eq!(app.chapter_index, 3);
+        assert!(matches!(app.view, View::Reader { .. }));
+        assert!(app.can_jump_back());
+
+        // 3. footer_tap_cycles = false prevents accidental bottom-bar footer cycling.
+        let before_mode = app.state.footer_mode;
+        app.state.footer_tap_cycles = false;
+        assert_eq!(app.handle_tap(536, SCREEN_HEIGHT - 40), None);
+        assert_eq!(app.state.footer_mode, before_mode);
+
+        // 4. manga_rtl reverses horizontal Reader tap direction (left tap = next page).
+        app.jump_to_chapter(2, 0);
+        app.state.manga_rtl = true;
+        let _ = app.handle_tap(60, SCREEN_HEIGHT / 2);
+        // Either turned to next chapter/page or safely called PageNext (not PagePrev).
+        assert!(app.chapter_index >= 2);
+
+        // 5. ShelfActions modal rejects taps outside its buttons.
+        app.view = View::ShelfActions {
+            selected: 1,
+            action: ui::ShelfAction::Delete,
+        };
+        assert_eq!(app.handle_tap(20, 20), None);
+        assert!(matches!(app.view, View::ShelfActions { .. }));
+    }
+
+    #[test]
+    fn per_book_profiles_select_search_home_grid_and_highlights_scope() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        // 1. Per-book profile isolation: manga RTL does NOT leak when switching to a novel.
+        let mk = |title: &str, body: &str| crate::book::Chapter {
+            title: title.to_string(),
+            toc_level: 0,
+            blocks: vec![crate::book::TextBlock::Paragraph(vec![
+                crate::book::InlineSpan::plain(body),
+            ])],
+            footnotes: std::collections::HashMap::new(),
+        };
+        app.open_book(
+            Book {
+                title: "One Piece".into(),
+                author: None,
+                chapters: vec![mk("第 1 页", "Comic text.")],
+                footnotes: std::collections::HashMap::new(),
+                cover: None,
+            },
+            "onepiece.cbz".into(),
+        );
+        app.state.manga_rtl = true;
+        app.persist_progress();
+
+        app.open_book(
+            Book {
+                title: "Novel".into(),
+                author: None,
+                chapters: vec![
+                    mk("Ch1", "Voyage PagePress haptic feedback."),
+                    mk("Ch2", "Folio Kindle reading."),
+                ],
+                footnotes: std::collections::HashMap::new(),
+                cover: None,
+            },
+            "novel.epub".into(),
+        );
+        assert!(!app.state.manga_rtl, "manga_rtl must not leak to novel");
+
+        // Re-opening manga restores its own manga_rtl = true.
+        app.open_book(
+            Book {
+                title: "One Piece".into(),
+                author: None,
+                chapters: vec![mk("第 1 页", "Comic text.")],
+                footnotes: std::collections::HashMap::new(),
+                cover: None,
+            },
+            "onepiece.cbz".into(),
+        );
+        assert!(app.state.manga_rtl);
+
+        // 2. SelectParagraph [全书搜] opens View::Search with paragraph terms.
+        app.open_book(
+            Book {
+                title: "Novel".into(),
+                author: None,
+                chapters: vec![mk("Ch1", "Voyage PagePress haptic feedback.")],
+                footnotes: std::collections::HashMap::new(),
+                cover: None,
+            },
+            "novel.epub".into(),
+        );
+        app.view = View::SelectParagraph { selected: 0 };
+        let rects = ui::select_bar_rects(SCREEN_WIDTH);
+        assert_eq!(
+            app.handle_tap(rects[2].0 + rects[2].1 / 2, SCREEN_HEIGHT - 50),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::Search { .. }));
+
+        // 3. Home grid view toggle & format filter pill work and render cleanly.
+        app.shelf_books = vec![
+            ShelfBook {
+                path: PathBuf::from("a.epub"),
+                book_id: "a.epub".into(),
+                title: "Book A".into(),
+                author: None,
+                chapters_hint: 1,
+                format: "EPUB".into(),
+                folder: None,
+                read_only: false,
+            },
+            ShelfBook {
+                path: PathBuf::from("b.pdf"),
+                book_id: "b.pdf".into(),
+                title: "Paper B".into(),
+                author: None,
+                chapters_hint: 1,
+                format: "PDF".into(),
+                folder: None,
+                read_only: false,
+            },
+        ];
+        app.view = View::Home { selected: 0 };
+        let vr = ui::home_view_btn_rect(1);
+        assert_eq!(
+            app.handle_tap(vr.0 + vr.2 / 2, vr.1 + vr.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert!(app.state.shelf_grid);
+        let _ = app.render();
+        let fr = ui::home_filter_btn_rect(1);
+        assert_eq!(
+            app.handle_tap(fr.0 + fr.2 / 2, fr.1 + fr.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.state.shelf_filter, crate::storage::ShelfFilter::Books);
+        assert_eq!(app.filtered_shelf_indices(), vec![0]);
+
+        // 4. Highlights current-book scope filter toggles cleanly.
+        app.state
+            .add_highlight("novel.epub", "Novel", "Ch1", 0, 0, "Mine".into());
+        app.state
+            .add_highlight("other.epub", "Other", "Ch1", 0, 0, "Theirs".into());
+        app.view = View::Highlights {
+            selected: 0,
+            return_to_home: false,
+        };
+        assert_eq!(app.visible_highlight_indices().len(), 2);
+        let sr = ui::HIGHLIGHTS_SCOPE_RECT;
+        assert_eq!(
+            app.handle_tap(sr.0 + sr.2 / 2, sr.1 + sr.3 / 2),
+            Some(RefreshMode::Fast)
+        );
+        assert!(app.state.highlights_current_book_only);
+        assert_eq!(app.visible_highlight_indices().len(), 1);
+        let _ = app.render();
+    }
+
+    #[test]
+    fn eco_mode_snapshots_and_restores_settings() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        app.state.idle_standby_secs = 900;
+        app.state.auto_wifi_off = false;
+        app.state.frontlight_pct = Some(60);
+        app.device_status.frontlight_pct = Some(60);
+        app.device_status.wifi_enabled = Some(true);
+
+        // Enable Eco mode.
+        app.toggle_eco_mode();
+        assert!(app.state.eco_mode);
+        assert_eq!(app.state.idle_standby_secs, 300);
+        assert!(app.state.auto_wifi_off);
+        assert_eq!(app.take_pending_wifi_enabled(), Some(false));
+        assert_eq!(app.state.frontlight_pct, Some(20));
+        assert_eq!(app.take_pending_frontlight(), Some(20));
+
+        // Disable Eco mode restores prior values.
+        app.toggle_eco_mode();
+        assert!(!app.state.eco_mode);
+        assert_eq!(app.state.idle_standby_secs, 900);
+        assert!(!app.state.auto_wifi_off);
+        assert_eq!(app.state.frontlight_pct, Some(60));
+        assert_eq!(app.take_pending_frontlight(), Some(60));
+    }
+
+    #[test]
+    fn pagepress_lock_ignores_hardware_page_turns_but_allows_touch() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let initial_page = app.page_index;
+        app.state.pagepress_locked = true;
+        assert_eq!(
+            app.handle_input(InputEvent::PagePress {
+                button: PagePressButton::Right,
+                kind: PressKind::Short,
+            }),
+            None
+        );
+        assert_eq!(app.page_index, initial_page);
+
+        // Touchscreen tap on right zone still works (or opens menu on center).
+        assert!(app.handle_tap(536, 700).is_some());
+        assert!(matches!(
+            app.view,
+            View::Reader {
+                show_menu: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn wifi_view_password_keyboard_and_navigation() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        app.view = View::Wifi {
+            networks: vec![crate::transfer::WifiNetwork {
+                ssid: "StudyRoom".into(),
+                signal_dbm: -50,
+                secured: true,
+                saved: false,
+                connected: false,
+                network_id: None,
+            }],
+            selected: 0,
+            password_target: None,
+            password: String::new(),
+            show_password: false,
+            shift: false,
+            symbols: false,
+            status_msg: None,
+            return_to_menu: true,
+        };
+        let _ = app.render();
+
+        // Tap network row opens password prompt.
+        assert_eq!(
+            app.handle_tap(200, ui::WIFI_LIST_Y + 40),
+            Some(RefreshMode::Fast)
+        );
+        assert!(matches!(
+            app.view,
+            View::Wifi {
+                password_target: Some(_),
+                ..
+            }
+        ));
+
+        // Toggle show_password & Shift, render both lowercase and symbols layouts.
+        let show_x = SCREEN_WIDTH - ui::HOME_MARGIN_X - 104 - 10 - 56;
+        assert_eq!(
+            app.handle_tap(show_x, ui::WIFI_PW_BOX_Y + 30),
+            Some(RefreshMode::Fast)
+        );
+        if let View::Wifi {
+            ref mut password,
+            ref mut shift,
+            ref mut symbols,
+            show_password,
+            ..
+        } = app.view
+        {
+            assert!(show_password);
+            password.push_str("Ab1!");
+            *shift = true;
+            *symbols = true;
+        }
+        let _ = app.render();
+
+        // Cancel returns to network list, Back returns to Reader Menu.
+        assert_eq!(
+            app.handle_tap(
+                SCREEN_WIDTH - ui::HOME_MARGIN_X - 60,
+                ui::TRANSFER_FOOTER_Y + 44
+            ),
+            Some(RefreshMode::Fast)
+        );
+        assert!(matches!(
+            app.view,
+            View::Wifi {
+                password_target: None,
+                ..
+            }
+        ));
+        assert_eq!(
+            app.handle_tap(
+                SCREEN_WIDTH - ui::HOME_MARGIN_X - 60,
+                ui::TRANSFER_FOOTER_Y + 44
+            ),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(
+            app.view,
+            View::Reader {
+                show_menu: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn system_tools_cache_clear_and_two_step_reboot_confirm() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let cache_dir = app.base_dir.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(cache_dir.join("book1.json.gz"), b"abcdef").unwrap();
+
+        app.open_system_tools_view(true);
+        assert!(matches!(
+            app.view,
+            View::SystemTools {
+                confirm_reboot: false,
+                cache_files: 1,
+                ..
+            }
+        ));
+        let _ = app.render();
+
+        // First clear cache.
+        assert_eq!(
+            app.handle_command(AppCommand::ClearBookCache),
+            Some(RefreshMode::Fast)
+        );
+        assert!(!cache_dir.join("book1.json.gz").exists());
+
+        // Reboot requires 2 steps.
+        assert_eq!(
+            app.handle_command(AppCommand::RequestReboot),
+            Some(RefreshMode::Fast)
+        );
+        assert!(!app.take_pending_reboot());
+        let _ = app.render();
+        assert_eq!(
+            app.handle_command(AppCommand::ConfirmReboot),
+            Some(RefreshMode::Full)
+        );
+        assert!(app.take_pending_reboot());
+
+        // Cleanup temp dir.
+        let _ = std::fs::remove_dir_all(&app.base_dir);
+    }
+
+    #[test]
+    fn english_ui_renders_all_views_cleanly() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        app.state.ui_lang = crate::storage::UiLang::En;
+        app.view = View::Home { selected: 0 };
+        let _ = app.render();
+        for tab in ui::MenuTab::ALL {
+            app.menu_tab = tab;
+            app.view = View::Reader {
+                show_menu: true,
+                menu_selected: 0,
+            };
+            let _ = app.render();
+        }
+        app.open_toc_view();
+        let _ = app.render();
+        app.view = View::TocJump { digits: "1".into() };
+        let _ = app.render();
+        app.open_search_view();
+        let _ = app.render();
+        app.view = View::Highlights {
+            selected: 0,
+            return_to_home: false,
+        };
+        let _ = app.render();
+        app.view = View::Files {
+            tab: ui::FileTab::Books,
+            selected: 0,
+            confirm_delete: false,
+            status_msg: None,
+        };
+        let _ = app.render();
+        app.open_font_picker();
+        let _ = app.render();
+        app.view = View::Dictionary {
+            terms: vec!["Folio".into()],
+            selected: 0,
+            hits: Vec::new(),
+            has_dicts: false,
+        };
+        let _ = app.render();
+        app.view = View::Transfer {
+            return_to_home: false,
+        };
+        let _ = app.render();
+        app.open_wifi_view(true);
+        let _ = app.render();
+        app.open_system_tools_view(true);
+        let _ = app.render();
+        app.view = View::ConfirmHandoff {
+            return_to_home: false,
+            script_path: Some("/mnt/us/documents/VoyagerOS.sh".into()),
+        };
+        let _ = app.render();
+        app.view = View::Standby {
+            return_to_home: false,
+        };
+        let _ = app.render();
+    }
+
+    #[test]
+    fn image_lightbox_opens_rotates_and_closes_without_blocking_comics() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 64, 48);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&vec![0x88u8; 64 * 48]).unwrap();
+        }
+        let img_path = std::env::temp_dir().join(format!("folio_zoom_{}.png", std::process::id()));
+        std::fs::write(&img_path, &png_bytes).unwrap();
+        app.open_book(
+            Book {
+                title: "Paper".into(),
+                author: None,
+                cover: None,
+                footnotes: HashMap::new(),
+                chapters: vec![crate::book::Chapter {
+                    title: "Ch1".into(),
+                    toc_level: 0,
+                    footnotes: HashMap::new(),
+                    blocks: vec![
+                        crate::book::TextBlock::Paragraph(vec![crate::book::InlineSpan::plain(
+                            "Intro text.",
+                        )]),
+                        crate::book::TextBlock::Image {
+                            alt: Some("Fig 1".into()),
+                            caption: Some("Figure 1: Sample".into()),
+                            source: crate::book::ImageSource::Embedded(png_bytes),
+                            is_jpeg: false,
+                        },
+                    ],
+                }],
+            },
+            "paper.pdf".into(),
+        );
+        app.view = View::Reader {
+            show_menu: false,
+            menu_selected: 0,
+        };
+        assert_eq!(app.pages[0].images.len(), 1);
+        let im = &app.pages[0].images[0];
+        let cx = im.x + im.width / 2;
+        let cy = im.y + im.height / 2;
+        assert_eq!(app.handle_tap(cx, cy), Some(RefreshMode::Full));
+        assert!(matches!(
+            app.view,
+            View::ImageZoom {
+                block_index: 1,
+                rotated: false
+            }
+        ));
+        let _ = app.render();
+        // Tap Rotate pill.
+        let rot_x = SCREEN_WIDTH - HOME_MARGIN_X - 180 - 16 - 90;
+        assert_eq!(
+            app.handle_tap(rot_x, TRANSFER_FOOTER_Y + 44),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::ImageZoom { rotated: true, .. }));
+        let _ = app.render();
+        // Tap body to close.
+        assert_eq!(app.handle_tap(500, 500), Some(RefreshMode::Full));
+        assert!(matches!(
+            app.view,
+            View::Reader {
+                show_menu: false,
+                ..
+            }
+        ));
+        let _ = std::fs::remove_file(&img_path);
+    }
+
+    #[test]
+    fn highlight_margin_bar_and_sentence_excerpt_selection_work() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        app.open_book(
+            Book {
+                title: "Sentences".into(),
+                author: None,
+                cover: None,
+                footnotes: HashMap::new(),
+                chapters: vec![crate::book::Chapter {
+                    title: "Ch1".into(),
+                    toc_level: 0,
+                    footnotes: HashMap::new(),
+                    blocks: vec![crate::book::TextBlock::Paragraph(vec![
+                        crate::book::InlineSpan::plain(
+                            "第一句话在这里。第二句话在这里。第三句话在这里。",
+                        ),
+                    ])],
+                }],
+            },
+            "sents.epub".into(),
+        );
+        app.view = View::SelectParagraph { selected: 0 };
+        let _ = app.render();
+        let pill = ui::select_sentence_pill_rect(SCREEN_WIDTH, SCREEN_HEIGHT);
+        // Cycle Full -> Sent 1 -> Sent 2 -> Save.
+        assert_eq!(
+            app.handle_tap(pill.0 + 20, pill.1 + 20),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.select_sentence, Some(0));
+        assert_eq!(
+            app.handle_tap(pill.0 + 20, pill.1 + 20),
+            Some(RefreshMode::Fast)
+        );
+        assert_eq!(app.select_sentence, Some(1));
+        let _ = app.render();
+        assert_eq!(
+            app.handle_command(AppCommand::Confirm),
+            Some(RefreshMode::Partial)
+        );
+        assert_eq!(app.state.highlights.len(), 1);
+        assert_eq!(app.state.highlights[0].excerpt, "第二句话在这里。");
+        assert_eq!(app.state.highlights[0].block_index, Some(0));
+        // Rendering the page draws the subtle 3px vertical pencil bar in the left margin.
+        let canvas = app.render();
+        let bar_x = app.effective_config().margin_x.saturating_sub(18);
+        let reg = app.pages[0].paragraphs[0];
+        assert_eq!(canvas.get_pixel(bar_x, reg.top + 8), Some(0x33));
+    }
+
+    #[test]
+    fn shelf_search_and_book_detail_mark_finished_work() {
+        let Some(mut app) = make_test_app() else {
+            return;
+        };
+        app.shelf_books = vec![
+            ShelfBook {
+                path: PathBuf::from("novels/dune.epub"),
+                book_id: "novels/dune.epub".into(),
+                title: "Dune".into(),
+                author: Some("Frank Herbert".into()),
+                chapters_hint: 12,
+                format: "EPUB".into(),
+                folder: Some("novels".into()),
+                read_only: false,
+            },
+            ShelfBook {
+                path: PathBuf::from("papers/attention.pdf"),
+                book_id: "papers/attention.pdf".into(),
+                title: "Attention Is All You Need".into(),
+                author: Some("Vaswani".into()),
+                chapters_hint: 6,
+                format: "PDF".into(),
+                folder: Some("papers".into()),
+                read_only: false,
+            },
+        ];
+        assert_eq!(app.shelf_folders(), vec!["novels", "papers"]);
+        assert_eq!(app.shelf_search_indices("herbert"), vec![0]);
+        assert_eq!(app.shelf_search_indices("papers"), vec![1]);
+
+        app.view = View::Home { selected: 0 };
+        let sr = ui::home_search_btn_rect();
+        assert_eq!(
+            app.handle_tap(sr.0 + 10, sr.1 + 10),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::ShelfSearch { .. }));
+        let _ = app.render();
+        assert_eq!(
+            app.handle_command(AppCommand::Back),
+            Some(RefreshMode::Full)
+        );
+        assert!(matches!(app.view, View::Home { .. }));
+
+        // Mark Dune finished from detail card (returning from ShelfSearch triggers sort_shelf).
+        let dune_idx = app
+            .shelf_books
+            .iter()
+            .position(|b| b.book_id == "novels/dune.epub")
+            .unwrap();
+        app.view = View::ShelfActions {
+            selected: dune_idx + 1,
+            action: ui::ShelfAction::Choose,
+        };
+        let _ = app.render();
+        assert_eq!(
+            app.handle_command(AppCommand::ToggleBookFinished),
+            Some(RefreshMode::Fast)
+        );
+        assert!(app.state.progress["novels/dune.epub"].finished);
+        app.state.shelf_filter = crate::storage::ShelfFilter::Finished;
+        assert_eq!(app.filtered_shelf_indices(), vec![dune_idx]);
     }
 }

@@ -1,12 +1,14 @@
 # Folio · 素笺
 
+[English](README_EN.md) · **简体中文**
+
 **让尘封的 Kindle Voyage，回归一页好纸的质感与手感。**
 
 *A lightweight pure-Rust native e-ink reading environment for Kindle Voyage (7th gen, 300 ppi).*
 
 [![Device](https://img.shields.io/badge/device-Kindle%20Voyage%20(7th%20gen)-111111)](https://bdarno.github.io/Folio/)
 [![Core](https://img.shields.io/badge/core-Pure%20Rust%20%C2%B7%20Zero%20C%20Deps-orange)](Cargo.toml)
-[![Binary](https://img.shields.io/badge/ARMv7%20static-2.0%20MB-2b2b2b)](Makefile)
+[![Binary](https://img.shields.io/badge/ARMv7%20static-2.4%20MB-2b2b2b)](Makefile)
 [![License](https://img.shields.io/badge/license-Apache--2.0%20%2F%20MIT-blue)](LICENSE-MIT)
 [![Site](https://img.shields.io/badge/website-bdarno.github.io%2FFolio-000000)](https://bdarno.github.io/Folio/)
 
@@ -46,6 +48,7 @@
 - **手机扫码即用**：无需安装 App，浏览器扫码即可上传书籍/字体/壁纸/词典、搜索当前书、批注书摘、导出 Markdown 与校准触控坐标轴。
 - **离线 StarDict 词典**：纯 Rust 实现 `.ifo / .idx / .idx.gz / .dict / .dict.dz`（RFC 1952 `Z_FULL_FLUSH` 随机分块解压），选段即可本地查词。
 - **屏上 5 栏文件管理**：直接在 Kindle 浏览和管理书籍、字体、壁纸、词典与日志（只读保护原厂 `documents/` 目录）。
+- **完整系统控制与中英双语 UI**：内置 `Wi-Fi` 网络管理（扫描/连接/忘记/带大小写与符号密码键盘）、一键飞行省电模式（Eco，快照并在关闭时恢复原设置）、压感防误触锁定与三档灵敏度、DRV2667 三档震动强度、实时时区校准（`UTC-12..UTC+14`）、缓存清理与两步确认安全重启，并支持全界面 **简体中文 / English** 实时切换。
 
 ### 4. 休眠美学 & 双系统无痛共存
 - **全屏不透明壁纸**：仓库内置 3 张 `1072×1448` 纯灰阶水墨壁纸（`folio/wallpapers/`），同时支持透明 PNG 末帧叠加、书籍封面与每日书摘日历看板。

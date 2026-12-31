@@ -8,14 +8,22 @@ mod reflow;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use flate2::read::ZlibDecoder;
-use hayro_syntax::object::{Stream, String as PdfString};
+use hayro_syntax::object::{Array, Dict, Object, ObjectIdentifier, Stream, String as PdfString};
 use hayro_syntax::reader::{Reader, ReaderExt};
 use hayro_syntax::{Filter, LoadPdfError, Pdf};
+
+#[derive(Debug, Clone)]
+pub(super) struct PdfOutlineItem {
+    pub title: String,
+    pub level: u8,
+    pub page_index: usize,
+}
 
 use crate::book::{Book, BookMeta};
 
@@ -115,6 +123,7 @@ pub(super) fn parse(bytes: Vec<u8>, path: &Path, fallback: String) -> io::Result
     let info = pdf.metadata();
     let title = info.title.as_deref().and_then(field).unwrap_or(fallback);
     let author = info.author.as_deref().and_then(field);
+    let outlines = extract_outlines(&pdf);
     let mut pages = Vec::new();
     let mut fonts = fonts::Fonts::default();
     let mut remaining = MAX_TEXT;
@@ -131,11 +140,7 @@ pub(super) fn parse(bytes: Vec<u8>, path: &Path, fallback: String) -> io::Result
     drop(pdf);
     drop(fonts);
     gaps::restore(&mut pages);
-    let mut text = reflow::Document::default();
-    for (index, page) in pages.into_iter().enumerate() {
-        text.add_page(index + 1, page);
-    }
-    let (chapters, cover) = text.finish();
+    let (chapters, cover) = reflow::build_document(pages, &outlines);
     if chapters.is_empty() {
         return Err(unsupported("PDF 没有可读取的文字或 JPEG 页面"));
     }
@@ -146,6 +151,78 @@ pub(super) fn parse(bytes: Vec<u8>, path: &Path, fallback: String) -> io::Result
         cover: cover.map(|image| (image, true)),
         footnotes: Default::default(),
     })
+}
+
+fn extract_outlines(pdf: &Pdf) -> Vec<PdfOutlineItem> {
+    const MAX_OUTLINES: usize = 512;
+    let xref = pdf.xref();
+    let Some(root) = xref.get::<Dict<'_>>(xref.root_id()) else {
+        return Vec::new();
+    };
+    let Some(outlines_dict) = root.get::<Dict<'_>>("Outlines") else {
+        return Vec::new();
+    };
+    let mut page_map: HashMap<ObjectIdentifier, usize> = HashMap::new();
+    for (idx, page) in pdf.pages().iter().enumerate() {
+        if let Some(id) = page.raw().obj_id() {
+            page_map.insert(id, idx);
+        }
+    }
+    let mut visited: HashSet<ObjectIdentifier> = HashSet::new();
+    let mut items: Vec<PdfOutlineItem> = Vec::new();
+
+    fn walk(
+        dict: &Dict<'_>,
+        level: u8,
+        page_map: &HashMap<ObjectIdentifier, usize>,
+        visited: &mut HashSet<ObjectIdentifier>,
+        out: &mut Vec<PdfOutlineItem>,
+    ) {
+        let mut current = dict.get::<Dict<'_>>("First");
+        while let Some(node) = current {
+            if out.len() >= MAX_OUTLINES {
+                break;
+            }
+            if let Some(id) = node.obj_id()
+                && !visited.insert(id)
+            {
+                break;
+            }
+            let title = node
+                .get::<PdfString>("Title")
+                .and_then(|s| field(&s))
+                .unwrap_or_default();
+            let dest_array = node.get::<Array<'_>>("Dest").or_else(|| {
+                node.get::<Dict<'_>>("A")
+                    .and_then(|a| a.get::<Array<'_>>("D"))
+            });
+            let page_index = dest_array.and_then(|arr| {
+                use hayro_syntax::object::MaybeRef;
+                let first = arr.raw_iter().next()?;
+                match first {
+                    MaybeRef::Ref(r) => page_map.get(&r.into()).copied(),
+                    MaybeRef::NotRef(Object::Dict(d)) => page_map.get(&d.obj_id()?).copied(),
+                    _ => None,
+                }
+            });
+            if let Some(pi) = page_index
+                && !title.is_empty()
+            {
+                out.push(PdfOutlineItem {
+                    title,
+                    level: level.min(2),
+                    page_index: pi,
+                });
+            }
+            if level < 2 {
+                walk(&node, level + 1, page_map, visited, out);
+            }
+            current = node.get::<Dict<'_>>("Next");
+        }
+    }
+
+    walk(&outlines_dict, 0, &page_map, &mut visited, &mut items);
+    items
 }
 
 // Page::page_stream caches decoded data for the lifetime of the PDF. On long

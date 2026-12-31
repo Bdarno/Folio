@@ -524,6 +524,7 @@ impl<R: Read + Seek> Records<'_, R> {
             .map(|idx| self.read(idx, 1024 * 1024))
             .transpose()?;
         let (markup, styles) = split_flows(&raw, fdst.as_deref())?;
+        let use_filepos = header.encoding == ENCODING_UTF8 || std::str::from_utf8(markup).is_ok();
         let html = decode_mobi_bytes(markup, header.encoding);
         drop(raw);
 
@@ -547,9 +548,10 @@ impl<R: Read + Seek> Records<'_, R> {
                     .or_else(|| first.checked_add(offset).and_then(|i| self.image(i)))
             })
         };
-        let chapters = parse_mobi_html(&html, &styles, &mut image);
+        let (chapters, toc_is_trustworthy) =
+            parse_mobi_html(&html, &styles, use_filepos, &mut image);
         drop(html);
-        let chapters = reconstruct_chapters(chapters, false);
+        let chapters = reconstruct_chapters(chapters, toc_is_trustworthy);
         if chapters.is_empty() {
             return Err(invalid("MOBI contains no readable content"));
         }
@@ -855,10 +857,539 @@ fn spans_to_plain(spans: &[InlineSpan]) -> String {
     out
 }
 
+#[derive(Debug, Clone)]
+struct MobiTocEntry {
+    src_pos: usize,
+    target_pos: usize,
+    label: String,
+    is_root: bool,
+}
+
+#[derive(Debug)]
+struct MobiParsedChapter {
+    chapter: Chapter,
+    start_pos: usize,
+    block_offsets: Vec<usize>,
+}
+
+fn normalize_mobi_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() || ch == '\u{3000}' || ch == '\u{00a0}' {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+        } else {
+            if pending_space {
+                out.push(' ');
+                pending_space = false;
+            }
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_mobi_back_toc_label(label: &str) -> bool {
+    let t = label.trim();
+    matches!(
+        t,
+        "返回总目录"
+            | "返回目录"
+            | "回总目录"
+            | "回目录"
+            | "回到总目录"
+            | "回到目录"
+            | "返回上一级"
+            | "返回"
+            | "目录页"
+    ) || t.eq_ignore_ascii_case("back to toc")
+        || t.eq_ignore_ascii_case("back to contents")
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    let mut quote: Option<char> = None;
+    for ch in input.chars() {
+        if in_tag {
+            match quote {
+                Some(q) if ch == q => quote = None,
+                Some(_) => {}
+                None if ch == '"' || ch == '\'' => quote = Some(ch),
+                None if ch == '>' => in_tag = false,
+                None => {}
+            }
+        } else if ch == '<' {
+            in_tag = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn parse_filepos_attr(attrs: &str) -> Option<usize> {
+    let val = attribute(attrs, "filepos")?;
+    val.trim().parse::<usize>().ok()
+}
+
+fn parse_mobi_filepos_links(html: &str) -> Vec<MobiTocEntry> {
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    let mut raw_links: Vec<MobiTocEntry> = Vec::new();
+    let mut first_pagebreak: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        let tag_start = lt + 1;
+        if tag_start >= bytes.len() {
+            break;
+        }
+        if html[tag_start..].starts_with("!--") {
+            if let Some(rel_end) = html[tag_start + 3..].find("-->") {
+                pos = tag_start + 3 + rel_end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let mut cursor = tag_start;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    tag_end = Some(cursor);
+                    break;
+                }
+                None => {}
+            }
+            cursor += 1;
+        }
+        let Some(gt) = tag_end else {
+            break;
+        };
+        let raw_tag = html[tag_start..gt].trim();
+        pos = gt + 1;
+        if raw_tag.is_empty() || raw_tag.starts_with('/') || raw_tag.starts_with('!') {
+            continue;
+        }
+        let body = raw_tag.trim_end_matches('/').trim();
+        let split_idx = body
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(body.len());
+        let name = body[..split_idx].to_ascii_lowercase();
+        let attrs = &body[split_idx..];
+
+        if name == "mbp:pagebreak" && first_pagebreak.is_none() {
+            first_pagebreak = Some(lt);
+            continue;
+        }
+        if name != "a" {
+            continue;
+        }
+        let Some(target_pos) = parse_filepos_attr(attrs) else {
+            continue;
+        };
+        if target_pos >= html.len() {
+            continue;
+        }
+        // Locate closing </a> without scanning unboundedly.
+        let mut search_end = (pos + 512).min(html.len());
+        while search_end < html.len() && !html.is_char_boundary(search_end) {
+            search_end += 1;
+        }
+        let slice = &html[pos..search_end];
+        let lower_slice = slice.to_ascii_lowercase();
+        let Some(close_rel) = lower_slice.find("</a") else {
+            continue;
+        };
+        let inner = &slice[..close_rel];
+        let label = normalize_mobi_label(&decode_html_entities(&strip_html_tags(inner)));
+        if label.is_empty() || label.chars().count() > 80 || is_mobi_back_toc_label(&label) {
+            continue;
+        }
+        raw_links.push(MobiTocEntry {
+            src_pos: lt,
+            target_pos,
+            label,
+            is_root: false,
+        });
+    }
+
+    finalize_mobi_toc_links(raw_links, first_pagebreak, html.len())
+}
+
+fn finalize_mobi_toc_links(
+    mut raw_links: Vec<MobiTocEntry>,
+    first_pagebreak: Option<usize>,
+    html_len: usize,
+) -> Vec<MobiTocEntry> {
+    if raw_links.is_empty() {
+        return raw_links;
+    }
+
+    // Filter out links jumping backward to the front-matter TOC page itself.
+    let toc_boundary = first_pagebreak.unwrap_or(0);
+    if toc_boundary > 0 {
+        raw_links.retain(|l| !(l.target_pos < toc_boundary && l.src_pos >= toc_boundary));
+    }
+    if raw_links.is_empty() {
+        return raw_links;
+    }
+
+    // Identify global anthology root links: links sitting inside the opening TOC block
+    // before the earliest target offset whose targets span a large fraction of the book.
+    let min_target = raw_links.iter().map(|l| l.target_pos).min().unwrap_or(0);
+    let global_cutoff = if toc_boundary > 0 && toc_boundary <= min_target {
+        toc_boundary
+    } else {
+        min_target
+    };
+    let mut global_targets: Vec<usize> = raw_links
+        .iter()
+        .filter(|l| l.src_pos < global_cutoff)
+        .map(|l| l.target_pos)
+        .collect();
+    global_targets.sort_unstable();
+    global_targets.dedup();
+    let has_global_anthology = if global_targets.len() >= 2 {
+        let span = global_targets.last().unwrap() - global_targets.first().unwrap();
+        span >= html_len / 4
+    } else {
+        false
+    };
+    if has_global_anthology {
+        for link in &mut raw_links {
+            if link.src_pos < global_cutoff {
+                link.is_root = true;
+            }
+        }
+    }
+
+    // Deduplicate by target_pos, keeping root status if any TOC cluster promoted it
+    // and otherwise preferring the earliest link label.
+    raw_links.sort_by_key(|l| (l.target_pos, !l.is_root, l.src_pos));
+    let mut deduped: Vec<MobiTocEntry> = Vec::with_capacity(raw_links.len());
+    for link in raw_links {
+        if let Some(prev) = deduped.last()
+            && prev.target_pos == link.target_pos
+        {
+            continue;
+        }
+        deduped.push(link);
+    }
+    deduped
+}
+
+/// Fallback TOC extractor for KF8/AZW3 books that use `<a href="#id">` internal anchor links
+/// paired with `id="id"` or `<a name="id">` targets instead of legacy `filepos=` offsets.
+fn parse_mobi_anchor_toc_links(html: &str) -> Vec<MobiTocEntry> {
+    let bytes = html.as_bytes();
+    let mut pos = 0usize;
+    let mut anchors: HashMap<String, usize> = HashMap::new();
+    let mut pending_links: Vec<(usize, String, String)> = Vec::new();
+    let mut first_pagebreak: Option<usize> = None;
+
+    while pos < bytes.len() {
+        let Some(rel_lt) = bytes[pos..].iter().position(|&b| b == b'<') else {
+            break;
+        };
+        let lt = pos + rel_lt;
+        let tag_start = lt + 1;
+        if tag_start >= bytes.len() {
+            break;
+        }
+        if html[tag_start..].starts_with("!--") {
+            if let Some(rel_end) = html[tag_start + 3..].find("-->") {
+                pos = tag_start + 3 + rel_end + 3;
+            } else {
+                break;
+            }
+            continue;
+        }
+        let mut cursor = tag_start;
+        let mut quote: Option<u8> = None;
+        let mut tag_end = None;
+        while cursor < bytes.len() {
+            let b = bytes[cursor];
+            match quote {
+                Some(q) if b == q => quote = None,
+                Some(_) => {}
+                None if b == b'"' || b == b'\'' => quote = Some(b),
+                None if b == b'>' => {
+                    tag_end = Some(cursor);
+                    break;
+                }
+                None => {}
+            }
+            cursor += 1;
+        }
+        let Some(gt) = tag_end else {
+            break;
+        };
+        let raw_tag = html[tag_start..gt].trim();
+        pos = gt + 1;
+        if raw_tag.is_empty() || raw_tag.starts_with('/') || raw_tag.starts_with('!') {
+            continue;
+        }
+        let body = raw_tag.trim_end_matches('/').trim();
+        let split_idx = body
+            .find(|c: char| c.is_whitespace() || c == '/')
+            .unwrap_or(body.len());
+        let name = body[..split_idx].to_ascii_lowercase();
+        let attrs = &body[split_idx..];
+
+        if name == "mbp:pagebreak" && first_pagebreak.is_none() {
+            first_pagebreak = Some(lt);
+            continue;
+        }
+        if let Some(id) = attribute(attrs, "id")
+            .or_else(|| (name == "a").then(|| attribute(attrs, "name")).flatten())
+        {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                anchors.entry(trimmed.to_string()).or_insert(lt);
+            }
+        }
+        if name != "a" {
+            continue;
+        }
+        let Some(href) = attribute(attrs, "href") else {
+            continue;
+        };
+        let Some(frag) = href.trim().strip_prefix('#') else {
+            continue;
+        };
+        let frag = frag.trim();
+        if frag.is_empty() {
+            continue;
+        }
+        let mut search_end = (pos + 512).min(html.len());
+        while search_end < html.len() && !html.is_char_boundary(search_end) {
+            search_end += 1;
+        }
+        let slice = &html[pos..search_end];
+        let lower_slice = slice.to_ascii_lowercase();
+        let Some(close_rel) = lower_slice.find("</a") else {
+            continue;
+        };
+        let label =
+            normalize_mobi_label(&decode_html_entities(&strip_html_tags(&slice[..close_rel])));
+        if label.is_empty() || label.chars().count() > 80 || is_mobi_back_toc_label(&label) {
+            continue;
+        }
+        pending_links.push((lt, frag.to_string(), label));
+    }
+
+    let raw_links: Vec<MobiTocEntry> = pending_links
+        .into_iter()
+        .filter_map(|(src_pos, frag, label)| {
+            let target_pos = *anchors.get(&frag)?;
+            if target_pos >= html.len() || target_pos == src_pos {
+                return None;
+            }
+            Some(MobiTocEntry {
+                src_pos,
+                target_pos,
+                label,
+                is_root: false,
+            })
+        })
+        .collect();
+
+    finalize_mobi_toc_links(raw_links, first_pagebreak, html.len())
+}
+
+fn is_heading_candidate_block(align: TextAlign, spans: &[InlineSpan]) -> Option<String> {
+    let plain = normalize_mobi_label(&spans_to_plain(spans));
+    let char_count = plain.chars().count();
+    if char_count == 0 || char_count > 40 {
+        return None;
+    }
+    if plain.contains('。')
+        || plain.contains('！')
+        || plain.contains('？')
+        || plain.contains('；')
+        || plain.contains(';')
+    {
+        return None;
+    }
+    let all_bold = spans
+        .iter()
+        .filter(|s| !s.text.trim().is_empty())
+        .all(|s| s.style.bold);
+    let has_text = spans.iter().any(|s| !s.text.trim().is_empty());
+    if has_text && (align == TextAlign::Center || all_bold) {
+        Some(plain)
+    } else {
+        None
+    }
+}
+
+fn apply_filepos_toc(parsed: Vec<MobiParsedChapter>, toc: &[MobiTocEntry]) -> (Vec<Chapter>, bool) {
+    if toc.is_empty() {
+        return (parsed.into_iter().map(|p| p.chapter).collect(), false);
+    }
+
+    let has_roots = toc.iter().filter(|e| e.is_root).count() >= 2;
+    let mut out: Vec<Chapter> = Vec::with_capacity(parsed.len().max(toc.len()));
+    let mut toc_idx = 0usize;
+    let mut matched_count = 0usize;
+    let mut seen_root = false;
+
+    for (ch_i, p) in parsed.iter().enumerate() {
+        let next_start = parsed.get(ch_i + 1).map_or(usize::MAX, |n| n.start_pos);
+        let win_lo = p.start_pos.saturating_sub(8);
+        let win_hi = next_start.saturating_sub(4);
+
+        while toc_idx < toc.len() && toc[toc_idx].target_pos < win_lo {
+            toc_idx += 1;
+        }
+        let mut ch_targets: Vec<&MobiTocEntry> = Vec::new();
+        while toc_idx < toc.len() && toc[toc_idx].target_pos < win_hi {
+            ch_targets.push(&toc[toc_idx]);
+            toc_idx += 1;
+        }
+
+        if ch_targets.is_empty() {
+            let level = if has_roots && seen_root { 1 } else { 0 };
+            out.push(Chapter {
+                title: p.chapter.title.clone(),
+                toc_level: level,
+                blocks: p.chapter.blocks.clone(),
+                footnotes: p.chapter.footnotes.clone(),
+            });
+            continue;
+        }
+
+        // Map each target offset to the first matching block index inside this chapter.
+        let mut split_points: Vec<(usize, &MobiTocEntry)> = Vec::with_capacity(ch_targets.len());
+        let mut search_from = 0usize;
+        for entry in ch_targets {
+            let want = entry.target_pos.saturating_sub(4);
+            let mut found = None;
+            for (bi, &off) in p.block_offsets.iter().enumerate().skip(search_from) {
+                if off >= want {
+                    found = Some(bi);
+                    break;
+                }
+            }
+            let bi = found.unwrap_or_else(|| {
+                if search_from < p.chapter.blocks.len() {
+                    search_from
+                } else {
+                    p.chapter.blocks.len().saturating_sub(1)
+                }
+            });
+            if let Some((prev_bi, prev_entry)) = split_points.last_mut()
+                && *prev_bi == bi
+            {
+                // Prefer root promotion if two links point to the exact same block.
+                if entry.is_root && !prev_entry.is_root {
+                    *prev_entry = entry;
+                }
+                continue;
+            }
+            split_points.push((bi, entry));
+            search_from = (bi + 1).min(p.chapter.blocks.len());
+        }
+
+        if split_points.is_empty() {
+            let level = if has_roots && seen_root { 1 } else { 0 };
+            out.push(Chapter {
+                title: p.chapter.title.clone(),
+                toc_level: level,
+                blocks: p.chapter.blocks.clone(),
+                footnotes: p.chapter.footnotes.clone(),
+            });
+            continue;
+        }
+
+        // Preserve any real leading blocks before the first target offset.
+        let first_bi = split_points[0].0;
+        if first_bi > 0 {
+            let lead_blocks = p.chapter.blocks[..first_bi].to_vec();
+            if !lead_blocks.is_empty() {
+                let level = if has_roots && seen_root { 1 } else { 0 };
+                out.push(Chapter {
+                    title: p.chapter.title.clone(),
+                    toc_level: level,
+                    blocks: lead_blocks,
+                    footnotes: HashMap::new(),
+                });
+            }
+        }
+
+        for (si, &(start_bi, entry)) in split_points.iter().enumerate() {
+            let end_bi = split_points
+                .get(si + 1)
+                .map_or(p.chapter.blocks.len(), |&(nbi, _)| nbi);
+            if start_bi >= end_bi || end_bi > p.chapter.blocks.len() {
+                continue;
+            }
+            let blocks = p.chapter.blocks[start_bi..end_bi].to_vec();
+            if blocks.is_empty() {
+                continue;
+            }
+            let level = if has_roots {
+                if entry.is_root {
+                    seen_root = true;
+                    0
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            matched_count += 1;
+            out.push(Chapter {
+                title: entry.label.clone(),
+                toc_level: level,
+                blocks,
+                footnotes: if si == 0 {
+                    p.chapter.footnotes.clone()
+                } else {
+                    HashMap::new()
+                },
+            });
+        }
+    }
+
+    // Drop calibre's trailing duplicate back-of-book TOC navigation dump.
+    while out.len() >= 4 {
+        let last_title = out.last().map(|c| c.title.trim()).unwrap_or("");
+        if last_title.eq_ignore_ascii_case("table of contents")
+            || last_title == "目录"
+            || last_title == "总目录"
+        {
+            out.pop();
+        } else {
+            break;
+        }
+    }
+
+    let trustworthy = matched_count >= 4 && matched_count * 2 >= out.len();
+    (out, trustworthy)
+}
+
 #[derive(Default)]
 struct HtmlParserState {
-    chapters: Vec<Chapter>,
+    chapters: Vec<MobiParsedChapter>,
     cur_blocks: Vec<TextBlock>,
+    cur_block_offsets: Vec<usize>,
+    cur_block_start: Option<usize>,
+    chapter_start_pos: usize,
+    current_pos: usize,
     cur_spans: Vec<InlineSpan>,
     style_stack: Vec<(String, InlineStyle)>,
     heading_level: Option<u8>,
@@ -875,6 +1406,7 @@ struct HtmlParserState {
     table_in_cell: bool,
     table_cell_buf: String,
     first_heading: Option<String>,
+    heading_candidate: Option<String>,
 }
 
 impl HtmlParserState {
@@ -882,9 +1414,15 @@ impl HtmlParserState {
         self.style_stack.last().map(|(_, s)| *s).unwrap_or_default()
     }
 
+    fn push_block(&mut self, block: TextBlock, offset: usize) {
+        self.cur_blocks.push(block);
+        self.cur_block_offsets.push(offset);
+    }
+
     fn flush_block(&mut self) {
         let spans = trim_mobi_spans(std::mem::take(&mut self.cur_spans));
         let align = std::mem::take(&mut self.active_align);
+        let offset = self.cur_block_start.take().unwrap_or(self.current_pos);
         if spans.is_empty() {
             return;
         }
@@ -896,42 +1434,65 @@ impl HtmlParserState {
                     self.first_heading = Some(trimmed.to_string());
                 }
             }
-            self.cur_blocks.push(TextBlock::Heading { level, spans });
+            self.push_block(TextBlock::Heading { level, spans }, offset);
         } else if self.in_pre > 0 {
-            self.cur_blocks
-                .push(TextBlock::CodeBlock(spans_to_plain(&spans)));
+            self.push_block(TextBlock::CodeBlock(spans_to_plain(&spans)), offset);
         } else if self.in_blockquote > 0 {
-            self.cur_blocks.push(TextBlock::BlockQuote(spans));
+            self.push_block(TextBlock::BlockQuote(spans), offset);
         } else if self.in_list_item {
-            self.cur_blocks.push(TextBlock::ListItem {
-                marker: "•".to_string(),
-                spans,
-            });
-        } else if align != TextAlign::Left {
-            self.cur_blocks
-                .push(TextBlock::AlignedParagraph { align, spans });
+            self.push_block(
+                TextBlock::ListItem {
+                    marker: "•".to_string(),
+                    spans,
+                },
+                offset,
+            );
         } else {
-            self.cur_blocks.push(TextBlock::Paragraph(spans));
+            if self.first_heading.is_none()
+                && self.heading_candidate.is_none()
+                && self
+                    .cur_blocks
+                    .iter()
+                    .all(|b| matches!(b, TextBlock::Image { .. }))
+                && let Some(cand) = is_heading_candidate_block(align, &spans)
+            {
+                self.heading_candidate = Some(cand);
+            }
+            if align != TextAlign::Left {
+                self.push_block(TextBlock::AlignedParagraph { align, spans }, offset);
+            } else {
+                self.push_block(TextBlock::Paragraph(spans), offset);
+            }
         }
     }
 
-    fn finish_chapter(&mut self) {
+    fn finish_chapter(&mut self, next_start_pos: usize) {
         self.flush_block();
         let blocks = std::mem::take(&mut self.cur_blocks);
+        let block_offsets = std::mem::take(&mut self.cur_block_offsets);
         let first_h = self.first_heading.take();
+        let cand_h = self.heading_candidate.take();
+        let start_pos = self.chapter_start_pos;
+        self.chapter_start_pos = next_start_pos;
         if blocks.is_empty() {
             return;
         }
-        let title = first_h.unwrap_or_else(|| format!("第 {} 节", self.chapters.len() + 1));
-        self.chapters.push(Chapter {
-            title,
-            toc_level: 0,
-            blocks,
-            footnotes: HashMap::new(),
+        let title = first_h
+            .or(cand_h)
+            .unwrap_or_else(|| format!("第 {} 节", self.chapters.len() + 1));
+        self.chapters.push(MobiParsedChapter {
+            chapter: Chapter {
+                title,
+                toc_level: 0,
+                blocks,
+                footnotes: HashMap::new(),
+            },
+            start_pos,
+            block_offsets,
         });
     }
 
-    fn handle_text(&mut self, raw: &str) {
+    fn handle_text(&mut self, raw: &str, text_pos: usize) {
         if self.skip_depth > 0 {
             return;
         }
@@ -940,12 +1501,16 @@ impl HtmlParserState {
             self.table_cell_buf.push_str(&decoded);
             return;
         }
+        if self.cur_block_start.is_none() && decoded.chars().any(|c| !c.is_whitespace()) {
+            self.cur_block_start = Some(text_pos);
+        }
         let style = self.current_style();
         let preserve = self.in_pre > 0;
         push_mobi_text(&decoded, style, preserve, &mut self.cur_spans);
     }
 
-    fn handle_open_tag(&mut self, tag: &str, attrs: &str, self_closing: bool) {
+    fn handle_open_tag(&mut self, tag: &str, attrs: &str, self_closing: bool, tag_pos: usize) {
+        self.current_pos = tag_pos;
         match tag {
             "head" | "style" | "script" => {
                 if !self_closing {
@@ -954,7 +1519,7 @@ impl HtmlParserState {
                 return;
             }
             "mbp:pagebreak" => {
-                self.finish_chapter();
+                self.finish_chapter(tag_pos);
                 return;
             }
             _ => {}
@@ -966,6 +1531,7 @@ impl HtmlParserState {
         match tag {
             "h1" | "h2" | "h3" | "h4" => {
                 self.flush_block();
+                self.cur_block_start = Some(tag_pos);
                 self.heading_level = Some(match tag {
                     "h1" => 1,
                     "h2" => 2,
@@ -975,6 +1541,7 @@ impl HtmlParserState {
             }
             "p" | "div" => {
                 self.flush_block();
+                self.cur_block_start = Some(tag_pos);
                 if let Some(a) = parse_align_attr(attrs) {
                     self.active_align = a;
                 }
@@ -991,28 +1558,32 @@ impl HtmlParserState {
             }
             "hr" => {
                 self.flush_block();
-                self.cur_blocks.push(TextBlock::ThematicBreak);
+                self.push_block(TextBlock::ThematicBreak, tag_pos);
             }
             "blockquote" => {
                 self.flush_block();
                 if !self_closing {
+                    self.cur_block_start = Some(tag_pos);
                     self.in_blockquote += 1;
                 }
             }
             "li" => {
                 self.flush_block();
                 if !self_closing {
+                    self.cur_block_start = Some(tag_pos);
                     self.in_list_item = true;
                 }
             }
             "pre" => {
                 self.flush_block();
                 if !self_closing {
+                    self.cur_block_start = Some(tag_pos);
                     self.in_pre += 1;
                 }
             }
             "table" => {
                 self.flush_block();
+                self.cur_block_start = Some(tag_pos);
                 self.in_table = !self_closing;
                 self.table_headers.clear();
                 self.table_rows.clear();
@@ -1109,11 +1680,11 @@ impl HtmlParserState {
                 }
             }
             "table" if self.in_table => {
+                let offset = self.cur_block_start.take().unwrap_or(self.current_pos);
                 if !self.table_headers.is_empty() || !self.table_rows.is_empty() {
-                    self.cur_blocks.push(TextBlock::Table {
-                        headers: std::mem::take(&mut self.table_headers),
-                        rows: std::mem::take(&mut self.table_rows),
-                    });
+                    let headers = std::mem::take(&mut self.table_headers);
+                    let rows = std::mem::take(&mut self.table_rows);
+                    self.push_block(TextBlock::Table { headers, rows }, offset);
                 }
                 self.in_table = false;
                 self.table_in_cell = false;
@@ -1128,24 +1699,49 @@ impl HtmlParserState {
     }
 }
 
+pub(crate) fn parse_standalone_html(html: &str) -> (Option<String>, Vec<Chapter>, bool) {
+    let lower = html.to_ascii_lowercase();
+    let title = lower.find("<title").and_then(|start| {
+        let gt = lower[start..].find('>')? + start + 1;
+        let end = lower[gt..].find("</title>")? + gt;
+        let raw = decode_html_entities(html[gt..end].trim());
+        let clean = normalize_mobi_label(&raw);
+        (!clean.is_empty()).then_some(clean)
+    });
+    let (chapters, trustworthy) = parse_mobi_html(html, &ClassStyles::new(), false, |_| None);
+    (title, chapters, trustworthy)
+}
+
 fn parse_mobi_html(
     html: &str,
     styles: &ClassStyles,
+    use_filepos: bool,
     mut image: impl FnMut(usize) -> Option<(ImageSource, bool)>,
-) -> Vec<Chapter> {
+) -> (Vec<Chapter>, bool) {
+    let toc = if use_filepos {
+        let filepos_toc = parse_mobi_filepos_links(html);
+        if !filepos_toc.is_empty() {
+            filepos_toc
+        } else {
+            parse_mobi_anchor_toc_links(html)
+        }
+    } else {
+        parse_mobi_anchor_toc_links(html)
+    };
     let mut state = HtmlParserState::default();
     let bytes = html.as_bytes();
     let mut pos = 0usize;
 
     while pos < bytes.len() {
         let Some(rel_lt) = bytes[pos..].iter().position(|&b| b == b'<') else {
-            state.handle_text(&html[pos..]);
+            state.handle_text(&html[pos..], pos);
             break;
         };
         if rel_lt > 0 {
-            state.handle_text(&html[pos..pos + rel_lt]);
+            state.handle_text(&html[pos..pos + rel_lt], pos);
         }
-        let tag_start = pos + rel_lt + 1;
+        let lt_pos = pos + rel_lt;
+        let tag_start = lt_pos + 1;
         if tag_start >= bytes.len() {
             break;
         }
@@ -1211,16 +1807,19 @@ fn parse_mobi_html(
                     let alt = attribute(attrs, "alt")
                         .filter(|s| !s.trim().is_empty())
                         .map(decode_html_entities);
-                    state.cur_blocks.push(TextBlock::Image {
-                        alt,
-                        caption: None,
-                        source,
-                        is_jpeg,
-                    });
+                    state.push_block(
+                        TextBlock::Image {
+                            alt,
+                            caption: None,
+                            source,
+                            is_jpeg,
+                        },
+                        lt_pos,
+                    );
                 }
                 continue;
             }
-            state.handle_open_tag(&name, attrs, self_closing);
+            state.handle_open_tag(&name, attrs, self_closing, lt_pos);
             if !self_closing
                 && state.skip_depth == 0
                 && matches!(name.as_str(), "p" | "div" | "span")
@@ -1253,8 +1852,8 @@ fn parse_mobi_html(
         }
     }
 
-    state.finish_chapter();
-    state.chapters
+    state.finish_chapter(html.len());
+    apply_filepos_toc(state.chapters, &toc)
 }
 
 #[cfg(test)]
@@ -1532,5 +2131,165 @@ mod tests {
             &book.chapters[1].blocks[1],
             TextBlock::BlockQuote(_)
         ));
+    }
+
+    #[test]
+    fn mobi_filepos_anthology_splits_chapters_and_preserves_hierarchy() {
+        // Mirror a real MOBI 6 anthology: zero <h1>, <mbp:pagebreak/>, global TOC links
+        // spanning >25% of file, per-book sub-TOCs, "返回总目录" back-link, duplicate TOC,
+        // and multiple chapters inside a single pagebreak chunk.
+        let mut body = String::new();
+        let b1_cover = format!(
+            "{}{}{}",
+            "<p align=\"center\">", "<img recindex=\"0001\"/>", "</p><mbp:pagebreak/>"
+        );
+        let b1_ch1 = "<p align=\"center\"><font size=\"5\"><b>一</b></font></p>\
+            <p>秋雨落在弄堂青石板上，窗棂里透出昏黄的灯光。</p>";
+        let b1_ch2 = "<p align=\"center\"><font size=\"5\"><b>二</b></font></p>\
+            <p>她提着竹篮拐进菜场，街口早点摊腾起白雾。</p>";
+        let b1_sub_toc_placeholder = "<p align=\"center\"><b>目录</b></p>\
+            <p><a filepos=0000000000>返回总目录</a></p><mbp:pagebreak/>";
+        let b2_cover = "<p align=\"center\"><img recindex=\"0002\"/></p><mbp:pagebreak/>";
+        let b2_ch1 = "<p align=\"center\"><font size=\"5\"><b>第一章</b></font></p>\
+            <p>那年夏天码头上格外热闹，汽笛声一阵紧似一阵。</p>";
+        let b2_ch2 = "<p align=\"center\"><font size=\"5\"><b>第二章</b></font></p>\
+            <p>夜幕降临时，江面只剩几盏渔火缓缓摇曳。</p>";
+
+        // Build placeholder TOC with fixed 10-digit filepos slots so we can patch exact offsets.
+        let head = "<html><head></head><body>\
+            <p align=\"center\"><font size=\"5\"><b>总目录</b></font></p>\
+            <p><a filepos=AAA0000000>众声喧哗</a></p>\
+            <p><a filepos=BBB0000000>长恨歌</a></p>\
+            <p><a filepos=CCC0000000>一</a></p>\
+            <p><a filepos=DDD0000000>二</a></p>\
+            <p><a filepos=EEE0000000>第一章</a></p>\
+            <p><a filepos=FFF0000000>第二章</a></p>\
+            <mbp:pagebreak/>";
+        // Wait: global TOC only contains the two book roots; per-book sub-TOCs live after each cover.
+        let head = head.replace(
+            "<p><a filepos=CCC0000000>一</a></p>\
+            <p><a filepos=DDD0000000>二</a></p>\
+            <p><a filepos=EEE0000000>第一章</a></p>\
+            <p><a filepos=FFF0000000>第二章</a></p>",
+            "",
+        );
+        body.push_str(&head);
+        let off_b1_cover = body.len() + "<p align=\"center\">".len();
+        body.push_str(&b1_cover);
+        body.push_str(b1_sub_toc_placeholder);
+        let off_b1_sub = body.len();
+        body.push_str(
+            "<p><a filepos=CCC0000000>一</a></p>\
+             <p><a filepos=DDD0000000>二</a></p><mbp:pagebreak/>",
+        );
+        let off_b1_ch1 = body.len();
+        body.push_str(b1_ch1);
+        let off_b1_ch2 = body.len();
+        body.push_str(b1_ch2);
+        body.push_str("<mbp:pagebreak/>");
+        let off_b2_cover = body.len() + "<p align=\"center\">".len();
+        body.push_str(b2_cover);
+        body.push_str(
+            "<p><a filepos=EEE0000000>第一章</a></p>\
+             <p><a filepos=FFF0000000>第二章</a></p><mbp:pagebreak/>",
+        );
+        let off_b2_ch1 = body.len();
+        body.push_str(b2_ch1);
+        let off_b2_ch2 = body.len();
+        body.push_str(b2_ch2);
+        body.push_str(
+            "<mbp:pagebreak/><p align=\"center\"><b>Table of Contents</b></p>\
+             <p><a filepos=AAA0000000>众声喧哗</a></p>",
+        );
+        body.push_str("</body></html>");
+        assert!(off_b1_sub > off_b1_cover);
+
+        let patched = body
+            .replace("AAA0000000", &format!("{off_b1_cover:010}"))
+            .replace("BBB0000000", &format!("{off_b2_cover:010}"))
+            .replace("CCC0000000", &format!("{off_b1_ch1:010}"))
+            .replace("DDD0000000", &format!("{off_b1_ch2:010}"))
+            .replace("EEE0000000", &format!("{off_b2_ch1:010}"))
+            .replace("FFF0000000", &format!("{off_b2_ch2:010}"));
+
+        let mut h = header(6);
+        h[108..112].copy_from_slice(&2u32.to_be_bytes());
+        let png = b"\x89PNG\r\n\x1a\n";
+        let data = palmdb(&[&h, patched.as_bytes(), png, png]);
+        let book = parse_mobi_bytes("fallback".to_string(), &data).expect("mobi anthology parses");
+
+        let summary: Vec<(&str, u8)> = book
+            .chapters
+            .iter()
+            .map(|c| (c.title.as_str(), c.toc_level))
+            .collect();
+        assert!(
+            summary.contains(&("众声喧哗", 0)),
+            "missing book 1 root: {summary:?}"
+        );
+        assert!(
+            summary.contains(&("长恨歌", 0)),
+            "missing book 2 root: {summary:?}"
+        );
+        assert!(
+            summary.contains(&("一", 1)) && summary.contains(&("二", 1)),
+            "missing split chapters for book 1: {summary:?}"
+        );
+        assert!(
+            summary.contains(&("第一章", 1)) && summary.contains(&("第二章", 1)),
+            "missing split chapters for book 2: {summary:?}"
+        );
+        assert!(
+            !summary.iter().any(|(t, _)| *t == "返回总目录"),
+            "back-link leaked into TOC: {summary:?}"
+        );
+        assert!(
+            !summary
+                .iter()
+                .any(|(t, _)| t.eq_ignore_ascii_case("table of contents")),
+            "trailing duplicate TOC leaked: {summary:?}"
+        );
+
+        let ch_one = book.chapters.iter().position(|c| c.title == "一").unwrap();
+        assert_eq!(book.display_chapter_title(ch_one), "众声喧哗 · 一");
+        let sub = book
+            .toc_row_subtitle(ch_one)
+            .expect("2-line preview subtitle");
+        assert!(sub.contains("秋雨落在弄堂青石板上"), "got subtitle: {sub}");
+    }
+
+    #[test]
+    fn mobi_anchor_toc_fallback_splits_kf8_anthology_and_preserves_hierarchy() {
+        let html = "<html><body>\
+            <p align=\"center\"><b>总目录</b></p>\
+            <p><a href=\"#book1\">卷一 朝花夕拾</a></p>\
+            <p><a href=\"#book2\">卷二 呐喊</a></p>\
+            <mbp:pagebreak/>\
+            <div id=\"book1\"><p>卷一扉页。</p></div>\
+            <p><a href=\"#b1c1\">狗·猫·鼠</a></p>\
+            <p><a href=\"#b1c2\">阿长与山海经</a></p>\
+            <mbp:pagebreak/>\
+            <div id=\"b1c1\"><p>从前我家里养过一只隐鼠。</p></div>\
+            <div id=\"b1c2\"><p>长妈妈，已经说过，是一个一向带领着我的女工。</p></div>\
+            <mbp:pagebreak/>\
+            <div id=\"book2\"><p>卷二扉页。</p></div>\
+            <p><a href=\"#b2c1\">狂人日记</a></p>\
+            <p><a href=\"#b2c2\">孔乙己</a></p>\
+            <mbp:pagebreak/>\
+            <div id=\"b2c1\"><p>今天晚上，很好的月光。</p></div>\
+            <div id=\"b2c2\"><p>鲁镇的酒店的格局，是和别处不同的。</p></div>\
+            </body></html>";
+        let (chapters, trustworthy) = parse_mobi_html(html, &ClassStyles::new(), false, |_| None);
+        assert!(trustworthy, "anchor TOC should be trustworthy");
+        let summary: Vec<(&str, u8)> = chapters
+            .iter()
+            .map(|c| (c.title.as_str(), c.toc_level))
+            .collect();
+        assert!(summary.contains(&("卷一 朝花夕拾", 0)), "{summary:?}");
+        assert!(summary.contains(&("卷二 呐喊", 0)), "{summary:?}");
+        assert!(summary.contains(&("狗·猫·鼠", 1)), "{summary:?}");
+        assert!(summary.contains(&("阿长与山海经", 1)), "{summary:?}");
+        assert!(summary.contains(&("狂人日记", 1)), "{summary:?}");
+        assert!(summary.contains(&("孔乙己", 1)), "{summary:?}");
     }
 }

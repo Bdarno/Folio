@@ -96,7 +96,19 @@ pub trait HardwareControls {
     fn set_auto_frontlight(&mut self, _enabled: bool) -> io::Result<()> {
         Ok(())
     }
+    fn set_pagepress_sensitivity(
+        &mut self,
+        _sens: crate::storage::PagePressSensitivity,
+    ) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_pagepress_locked(&mut self, _locked: bool) -> io::Result<()> {
+        Ok(())
+    }
     fn request_system_suspend(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    fn reboot_device(&mut self) -> io::Result<()> {
         Ok(())
     }
     fn set_prevent_screensaver(&mut self, _prevent: bool) -> io::Result<()> {

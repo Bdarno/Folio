@@ -68,26 +68,47 @@ impl ReadingStats {
         }
     }
 
+    #[allow(dead_code)]
     pub fn summary_line(&self, day_id: u64) -> Option<String> {
+        self.summary_line_for(day_id, UiLang::Zh)
+    }
+
+    pub fn summary_line_for(&self, day_id: u64, lang: UiLang) -> Option<String> {
         if self.total_pages == 0 {
             return None;
         }
         if self.last_day_id == day_id && self.today_pages > 0 {
             let mins = (self.today_secs / 60).max(1);
             if self.streak_days > 1 {
-                Some(format!(
-                    "今日已读 {mins} 分钟（{} 页）· 连续 {} 天",
-                    self.today_pages, self.streak_days
-                ))
+                Some(match lang {
+                    UiLang::Zh => format!(
+                        "今日已读 {mins} 分钟（{} 页）· 连续 {} 天",
+                        self.today_pages, self.streak_days
+                    ),
+                    UiLang::En => format!(
+                        "{mins} min today ({} pages) · {}-day streak",
+                        self.today_pages, self.streak_days
+                    ),
+                })
             } else {
-                Some(format!("今日已读 {mins} 分钟（{} 页）", self.today_pages))
+                Some(match lang {
+                    UiLang::Zh => format!("今日已读 {mins} 分钟（{} 页）", self.today_pages),
+                    UiLang::En => format!("{mins} min today ({} pages)", self.today_pages),
+                })
             }
         } else {
-            Some(format!(
-                "累计已读 {} 页 · 连续 {} 天",
-                self.total_pages,
-                self.streak_days.max(1)
-            ))
+            Some(match lang {
+                UiLang::Zh => format!(
+                    "累计已读 {} 页 · 连续 {} 天",
+                    self.total_pages,
+                    self.streak_days.max(1)
+                ),
+                UiLang::En => format!(
+                    "{} pages read · {}-day streak",
+                    self.total_pages,
+                    self.streak_days.max(1)
+                ),
+            })
         }
     }
 }
@@ -134,7 +155,11 @@ pub fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
-fn tz_offset_secs() -> i64 {
+static TZ_OVERRIDE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static TZ_OVERRIDE_MINS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn system_tz_offset_secs() -> i64 {
     static TZ_OFFSET_SECS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
     *TZ_OFFSET_SECS.get_or_init(|| {
         if let Ok(raw) = std::env::var("FOLIO_TZ_OFFSET_SECS")
@@ -156,6 +181,46 @@ fn tz_offset_secs() -> i64 {
         }
         0
     })
+}
+
+/// Set or clear a live timezone offset override (clamped to `UTC-12:00..=UTC+14:00`).
+pub fn set_tz_offset_mins(mins: Option<i32>) {
+    match mins {
+        Some(m) => {
+            let clamped = m.clamp(-720, 840);
+            TZ_OVERRIDE_MINS.store(clamped, std::sync::atomic::Ordering::Relaxed);
+            TZ_OVERRIDE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        None => {
+            TZ_OVERRIDE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// Return the currently effective timezone offset in minutes (`-720..=840`).
+pub fn effective_tz_offset_mins() -> i32 {
+    (tz_offset_secs() / 60).clamp(-720, 840) as i32
+}
+
+/// Format a timezone offset in minutes as `UTC+8`, `UTC-5`, `UTC+5:30`, etc.
+pub fn format_tz_offset(mins: i32) -> String {
+    let sign = if mins < 0 { '-' } else { '+' };
+    let abs = mins.unsigned_abs();
+    let h = abs / 60;
+    let m = abs % 60;
+    if m == 0 {
+        format!("UTC{sign}{h}")
+    } else {
+        format!("UTC{sign}{h}:{m:02}")
+    }
+}
+
+fn tz_offset_secs() -> i64 {
+    if TZ_OVERRIDE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        i64::from(TZ_OVERRIDE_MINS.load(std::sync::atomic::Ordering::Relaxed)) * 60
+    } else {
+        system_tz_offset_secs()
+    }
 }
 
 /// Return the current local calendar date using pure-Rust civil conversion plus the
@@ -189,6 +254,116 @@ pub struct TouchCalibration {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+pub enum UiLang {
+    #[default]
+    Zh,
+    En,
+}
+
+impl UiLang {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Zh => Self::En,
+            Self::En => Self::Zh,
+        }
+    }
+
+    pub fn is_en(self) -> bool {
+        self == Self::En
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Zh => "简体中文",
+            Self::En => "English",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Zh => "中文",
+            Self::En => "EN",
+        }
+    }
+}
+
+pub fn tr<'a>(lang: UiLang, zh: &'a str, en: &'a str) -> &'a str {
+    match lang {
+        UiLang::Zh => zh,
+        UiLang::En => en,
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PagePressSensitivity {
+    Light,
+    #[default]
+    Medium,
+    Firm,
+}
+
+impl PagePressSensitivity {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Light => Self::Medium,
+            Self::Medium => Self::Firm,
+            Self::Firm => Self::Light,
+        }
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Light => tr(lang, "轻", "Light"),
+            Self::Medium => tr(lang, "中", "Medium"),
+            Self::Firm => tr(lang, "重", "Firm"),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn sysfs_value(self) -> &'static str {
+        match self {
+            Self::Light => "1",
+            Self::Medium => "2",
+            Self::Firm => "3",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HapticStrength {
+    Off,
+    Soft,
+    #[default]
+    Crisp,
+}
+
+impl HapticStrength {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Soft,
+            Self::Soft => Self::Crisp,
+            Self::Crisp => Self::Off,
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        self != Self::Off
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::Off => tr(lang, "关", "Off"),
+            Self::Soft => tr(lang, "轻柔", "Soft"),
+            Self::Crisp => tr(lang, "清脆", "Crisp"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FooterMode {
     #[default]
     Progress,
@@ -209,13 +384,18 @@ impl FooterMode {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Progress => "章页进度",
-            Self::BookProgress => "全书进度",
-            Self::TimeRemaining => "剩余时间",
-            Self::BatteryStatus => "电量页码",
-            Self::MiniBar => "全览状态栏",
+            Self::Progress => tr(lang, "章页进度", "Chapter"),
+            Self::BookProgress => tr(lang, "全书进度", "Book %"),
+            Self::TimeRemaining => tr(lang, "剩余时间", "Time Left"),
+            Self::BatteryStatus => tr(lang, "电量页码", "Battery"),
+            Self::MiniBar => tr(lang, "全览状态栏", "Mini Bar"),
         }
     }
 }
@@ -240,10 +420,14 @@ impl TapZoneMode {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Standard => "标准左右",
-            Self::OneHand => "单手右持",
-            Self::Vertical => "上下翻页",
+            Self::Standard => tr(lang, "标准左右", "Standard"),
+            Self::OneHand => tr(lang, "单手右持", "One-Hand"),
+            Self::Vertical => tr(lang, "上下翻页", "Vertical"),
         }
     }
 }
@@ -270,10 +454,14 @@ pub enum StandbyMode {
 #[allow(dead_code)]
 impl StandbyMode {
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Dashboard => "日历看板",
-            Self::Cover => "书籍封面",
-            Self::Wallpaper => "自定义壁纸",
+            Self::Dashboard => tr(lang, "日历看板", "Dashboard"),
+            Self::Cover => tr(lang, "书籍封面", "Cover"),
+            Self::Wallpaper => tr(lang, "自定义壁纸", "Wallpaper"),
         }
     }
 
@@ -328,6 +516,69 @@ pub fn idle_standby_label(secs: u64) -> &'static str {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShelfFilter {
+    #[default]
+    All,
+    Books,
+    Pdf,
+    Comics,
+    Reading,
+    Unread,
+    Finished,
+}
+
+impl ShelfFilter {
+    pub fn next(self) -> Self {
+        match self {
+            Self::All => Self::Books,
+            Self::Books => Self::Pdf,
+            Self::Pdf => Self::Comics,
+            Self::Comics => Self::Reading,
+            Self::Reading => Self::Unread,
+            Self::Unread => Self::Finished,
+            Self::Finished => Self::All,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
+        match self {
+            Self::All => tr(lang, "全部", "All"),
+            Self::Books => tr(lang, "书籍", "Books"),
+            Self::Pdf => tr(lang, "论文", "PDF"),
+            Self::Comics => tr(lang, "漫画", "Comics"),
+            Self::Reading => tr(lang, "在读", "Reading"),
+            Self::Unread => tr(lang, "未读", "Unread"),
+            Self::Finished => tr(lang, "已读", "Done"),
+        }
+    }
+
+    pub fn matches_format(self, format: &str) -> bool {
+        let up = format.to_ascii_uppercase();
+        match self {
+            Self::All | Self::Reading | Self::Unread | Self::Finished => true,
+            Self::Pdf => up == "PDF",
+            Self::Comics => up == "CBZ",
+            Self::Books => up != "PDF" && up != "CBZ",
+        }
+    }
+
+    pub fn matches_book(self, format: &str, pct: Option<u8>, finished: bool) -> bool {
+        match self {
+            Self::All | Self::Books | Self::Pdf | Self::Comics => self.matches_format(format),
+            Self::Reading => !finished && pct.is_some_and(|p| p > 0),
+            Self::Unread => !finished && pct.is_none_or(|p| p == 0),
+            Self::Finished => finished,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BookProgress {
     pub chapter_index: usize,
@@ -336,8 +587,20 @@ pub struct BookProgress {
     pub page_index: usize,
     pub total_pages: usize,
     pub updated_at: u64,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landscape: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manga_rtl: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comic_split_spreads: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_crop_margins: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub font_size_delta: Option<i8>,
+    #[serde(default)]
+    pub finished: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,11 +621,16 @@ impl ShelfSort {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Recent => "最近阅读",
-            Self::Title => "书名",
-            Self::Format => "格式",
+            Self::Recent => tr(lang, "最近阅读", "Recent"),
+            Self::Title => tr(lang, "书名", "Title"),
+            Self::Format => tr(lang, "格式", "Format"),
         }
     }
 }
@@ -377,6 +645,8 @@ pub struct Highlight {
     pub chapter_index: usize,
     #[serde(default)]
     pub page_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block_index: Option<usize>,
     pub excerpt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
@@ -391,6 +661,7 @@ pub struct ShelfBook {
     pub author: Option<String>,
     pub chapters_hint: usize,
     pub format: String,
+    pub folder: Option<String>,
     pub read_only: bool,
 }
 
@@ -451,11 +722,16 @@ impl PageMargin {
         }
     }
 
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Narrow => "窄",
-            Self::Standard => "标准",
-            Self::Wide => "宽",
+            Self::Narrow => tr(lang, "窄", "Narrow"),
+            Self::Standard => tr(lang, "标准", "Normal"),
+            Self::Wide => tr(lang, "宽", "Wide"),
         }
     }
 }
@@ -479,6 +755,7 @@ impl PartialWaveform {
         }
     }
 
+    #[allow(dead_code)]
     pub fn short_label(self) -> &'static str {
         match self {
             Self::Reagl => "REAGL",
@@ -488,10 +765,14 @@ impl PartialWaveform {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Reagl => "REAGL（清晰）",
-            Self::Gl16 => "GL16（稳妥）",
-            Self::Du => "DU（极速）",
+            Self::Reagl => tr(lang, "REAGL（清晰）", "REAGL (Crisp)"),
+            Self::Gl16 => tr(lang, "GL16（稳妥）", "GL16 (Stable)"),
+            Self::Du => tr(lang, "DU（极速）", "DU (Fast)"),
         }
     }
 }
@@ -516,10 +797,14 @@ impl PageTurnAnim {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: UiLang) -> &'static str {
         match self {
-            Self::Curl => "折角微翻",
-            Self::Slide => "纸页拂过",
-            Self::Off => "关闭",
+            Self::Curl => tr(lang, "折角微翻", "Curl"),
+            Self::Slide => tr(lang, "纸页拂过", "Slide"),
+            Self::Off => tr(lang, "关闭", "Off"),
         }
     }
 
@@ -558,7 +843,33 @@ pub struct AppState {
     #[serde(default = "default_true")]
     pub auto_crop_margins: bool,
     #[serde(default = "default_true")]
+    pub comic_split_spreads: bool,
+    #[serde(default)]
+    pub manga_rtl: bool,
+    #[serde(default)]
+    pub toc_hide_aux: bool,
+    #[serde(default = "default_true")]
+    pub footer_tap_cycles: bool,
+    #[serde(default = "default_true")]
     pub haptic_enabled: bool,
+    #[serde(default)]
+    pub haptic_strength: Option<HapticStrength>,
+    #[serde(default)]
+    pub pagepress_locked: bool,
+    #[serde(default)]
+    pub pagepress_sensitivity: PagePressSensitivity,
+    #[serde(default)]
+    pub ui_lang: UiLang,
+    #[serde(default)]
+    pub eco_mode: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco_prev_standby: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco_prev_auto_wifi: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eco_prev_frontlight: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset_mins: Option<i32>,
     #[serde(default)]
     pub partial_waveform: PartialWaveform,
     #[serde(default)]
@@ -577,6 +888,12 @@ pub struct AppState {
     pub reading_stats: ReadingStats,
     pub last_book: Option<String>,
     pub shelf_sort: ShelfSort,
+    #[serde(default)]
+    pub shelf_grid: bool,
+    #[serde(default)]
+    pub shelf_filter: ShelfFilter,
+    #[serde(default)]
+    pub highlights_current_book_only: bool,
     pub progress: HashMap<String, BookProgress>,
     pub highlights: Vec<Highlight>,
     #[serde(default)]
@@ -598,7 +915,20 @@ impl Default for AppState {
             tap_zone_mode: TapZoneMode::default(),
             edge_brightness: true,
             auto_crop_margins: true,
+            comic_split_spreads: true,
+            manga_rtl: false,
+            toc_hide_aux: false,
+            footer_tap_cycles: true,
             haptic_enabled: true,
+            haptic_strength: None,
+            pagepress_locked: false,
+            pagepress_sensitivity: PagePressSensitivity::default(),
+            ui_lang: UiLang::default(),
+            eco_mode: false,
+            eco_prev_standby: None,
+            eco_prev_auto_wifi: None,
+            eco_prev_frontlight: None,
+            tz_offset_mins: None,
             partial_waveform: PartialWaveform::default(),
             page_turn_anim: PageTurnAnim::default(),
             footer_mode: FooterMode::Progress,
@@ -613,6 +943,9 @@ impl Default for AppState {
             reading_stats: ReadingStats::default(),
             last_book: None,
             shelf_sort: ShelfSort::default(),
+            shelf_grid: false,
+            shelf_filter: ShelfFilter::default(),
+            highlights_current_book_only: false,
             progress: HashMap::new(),
             highlights: Vec::new(),
             bookmarks: Vec::new(),
@@ -647,6 +980,19 @@ impl AppState {
         fs::write(&tmp_path, json)?;
         fs::rename(&tmp_path, path)?;
         Ok(())
+    }
+
+    pub fn effective_haptic_strength(&self) -> HapticStrength {
+        self.haptic_strength.unwrap_or(if self.haptic_enabled {
+            HapticStrength::Crisp
+        } else {
+            HapticStrength::Off
+        })
+    }
+
+    pub fn set_haptic_strength(&mut self, strength: HapticStrength) {
+        self.haptic_strength = Some(strength);
+        self.haptic_enabled = strength.is_enabled();
     }
 
     pub fn sort_shelf(&self, books: &mut [ShelfBook]) {
@@ -724,7 +1070,7 @@ impl AppState {
         total_pages: usize,
         chapter_count: usize,
     ) {
-        let prev_landscape = self.progress.get(book_id).and_then(|p| p.landscape);
+        let prev = self.progress.get(book_id).cloned();
         self.last_book = Some(book_id.to_string());
         self.progress.insert(
             book_id.to_string(),
@@ -734,14 +1080,65 @@ impl AppState {
                 page_index,
                 total_pages: total_pages.max(1),
                 updated_at: unix_now_secs(),
-                landscape: prev_landscape,
+                landscape: prev.as_ref().and_then(|p| p.landscape),
+                manga_rtl: prev.as_ref().and_then(|p| p.manga_rtl),
+                comic_split_spreads: prev.as_ref().and_then(|p| p.comic_split_spreads),
+                auto_crop_margins: prev.as_ref().and_then(|p| p.auto_crop_margins),
+                preset: prev.as_ref().and_then(|p| p.preset.clone()),
+                font_size_delta: prev.as_ref().and_then(|p| p.font_size_delta),
+                finished: prev.as_ref().is_some_and(|p| p.finished),
             },
         );
     }
 
+    pub fn toggle_book_finished(&mut self, book_id: &str, chapters_hint: usize) -> bool {
+        let entry = self
+            .progress
+            .entry(book_id.to_string())
+            .or_insert_with(|| BookProgress {
+                chapter_index: 0,
+                chapter_count: chapters_hint.max(1),
+                page_index: 0,
+                total_pages: 1,
+                updated_at: unix_now_secs(),
+                landscape: None,
+                manga_rtl: None,
+                comic_split_spreads: None,
+                auto_crop_margins: None,
+                preset: None,
+                font_size_delta: None,
+                finished: false,
+            });
+        entry.finished = !entry.finished;
+        entry.updated_at = unix_now_secs();
+        entry.finished
+    }
+
+    #[allow(dead_code)]
     pub fn set_book_landscape(&mut self, book_id: &str, landscape: bool) {
         if let Some(p) = self.progress.get_mut(book_id) {
             p.landscape = Some(landscape);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_book_profile(
+        &mut self,
+        book_id: &str,
+        landscape: bool,
+        manga_rtl: bool,
+        comic_split_spreads: bool,
+        auto_crop_margins: bool,
+        preset: &str,
+        font_size_delta: i8,
+    ) {
+        if let Some(p) = self.progress.get_mut(book_id) {
+            p.landscape = Some(landscape);
+            p.manga_rtl = Some(manga_rtl);
+            p.comic_split_spreads = Some(comic_split_spreads);
+            p.auto_crop_margins = Some(auto_crop_margins);
+            p.preset = Some(preset.to_string());
+            p.font_size_delta = Some(font_size_delta);
         }
     }
 
@@ -752,6 +1149,28 @@ impl AppState {
         chapter_title: &str,
         chapter_index: usize,
         page_index: usize,
+        excerpt: String,
+    ) {
+        self.add_highlight_block(
+            book_id,
+            book_title,
+            chapter_title,
+            chapter_index,
+            page_index,
+            None,
+            excerpt,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_highlight_block(
+        &mut self,
+        book_id: &str,
+        book_title: &str,
+        chapter_title: &str,
+        chapter_index: usize,
+        page_index: usize,
+        block_index: Option<usize>,
         excerpt: String,
     ) {
         let trimmed = excerpt.trim().to_string();
@@ -769,6 +1188,7 @@ impl AppState {
             chapter_title: chapter_title.to_string(),
             chapter_index,
             page_index,
+            block_index,
             excerpt: trimmed,
             note: None,
             created_at: unix_now_secs(),
@@ -789,8 +1209,13 @@ impl AppState {
     }
 
     pub fn export_highlights_markdown(&self) -> String {
+        let en = self.ui_lang == UiLang::En;
         if self.highlights.is_empty() && self.bookmarks.is_empty() {
-            return "# Folio · 素笺 书摘\n\n（暂无收藏书摘）\n".to_string();
+            return if en {
+                "# Folio Highlights\n\n(No highlights saved yet)\n".to_string()
+            } else {
+                "# Folio · 素笺 书摘\n\n（暂无收藏书摘）\n".to_string()
+            };
         }
         let mut order: Vec<String> = Vec::new();
         let mut grouped: HashMap<String, Vec<&Highlight>> = HashMap::new();
@@ -801,9 +1226,17 @@ impl AppState {
             grouped.entry(h.book_title.clone()).or_default().push(h);
         }
 
-        let mut out = String::from("# Folio · 素笺 书摘\n\n");
+        let mut out = if en {
+            String::from("# Folio Highlights\n\n")
+        } else {
+            String::from("# Folio · 素笺 书摘\n\n")
+        };
         for title in order {
-            out.push_str(&format!("## 《{title}》\n\n"));
+            if en {
+                out.push_str(&format!("## {title}\n\n"));
+            } else {
+                out.push_str(&format!("## 《{title}》\n\n"));
+            }
             if let Some(items) = grouped.get(&title) {
                 for h in items {
                     out.push_str(&format!("### {}\n\n", h.chapter_title));
@@ -812,7 +1245,7 @@ impl AppState {
                     }
                     out.push('\n');
                     if let Some(note) = h.note.as_deref().filter(|n| !n.trim().is_empty()) {
-                        out.push_str("**批注**\n\n");
+                        out.push_str(if en { "**Note**\n\n" } else { "**批注**\n\n" });
                         for line in note.lines() {
                             out.push_str(&format!("> {line}\n"));
                         }
@@ -822,18 +1255,121 @@ impl AppState {
             }
         }
         if !self.bookmarks.is_empty() {
-            out.push_str("## 折角书签\n\n");
+            out.push_str(if en {
+                "## Bookmarks\n\n"
+            } else {
+                "## 折角书签\n\n"
+            });
             for b in &self.bookmarks {
-                out.push_str(&format!(
-                    "- 第 {} 章 · 第 {} 页（{}）：{}\n",
-                    b.chapter_index + 1,
-                    b.page_index + 1,
-                    b.chapter_title,
-                    b.excerpt.replace('\n', " ")
-                ));
+                if en {
+                    out.push_str(&format!(
+                        "- Ch {} · P. {} ({}): {}\n",
+                        b.chapter_index + 1,
+                        b.page_index + 1,
+                        b.chapter_title,
+                        b.excerpt.replace('\n', " ")
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "- 第 {} 章 · 第 {} 页（{}）：{}\n",
+                        b.chapter_index + 1,
+                        b.page_index + 1,
+                        b.chapter_title,
+                        b.excerpt.replace('\n', " ")
+                    ));
+                }
             }
         }
         out
+    }
+}
+
+/// Count cached files and total bytes inside `base_dir/cache` plus `base_dir/library_cache.json`.
+pub fn cache_dir_stats(base_dir: &Path) -> (usize, u64) {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let cache_dir = base_dir.join("cache");
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    let lib_cache = base_dir.join("library_cache.json");
+    if lib_cache.is_file()
+        && let Ok(meta) = fs::metadata(&lib_cache)
+    {
+        files += 1;
+        bytes = bytes.saturating_add(meta.len());
+    }
+    (files, bytes)
+}
+
+/// Remove parsed-book cache files (`*.json.gz`, `*.tmp`) and `library_cache.json`.
+/// Never touches books, progress, highlights, bookmarks, wallpapers, fonts, or dicts.
+pub fn clear_folio_cache(base_dir: &Path) -> (usize, u64) {
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+    let cache_dir = base_dir.join("cache");
+    if let Ok(entries) = fs::read_dir(&cache_dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name().to_string_lossy().to_string();
+            if p.is_file() && (name.ends_with(".json.gz") || name.ends_with(".tmp")) {
+                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                    freed = freed.saturating_add(len);
+                }
+            }
+        }
+    }
+    let lib_cache = base_dir.join("library_cache.json");
+    if lib_cache.is_file() {
+        let len = fs::metadata(&lib_cache).map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(&lib_cache).is_ok() {
+            removed += 1;
+            freed = freed.saturating_add(len);
+        }
+    }
+    (removed, freed)
+}
+
+/// Return available free space in MiB on the filesystem hosting `path`.
+pub fn storage_free_mb(path: &Path) -> Option<u64> {
+    let target = if path.exists() { path } else { Path::new(".") };
+    #[cfg(target_os = "linux")]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(target.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc != 0 {
+            return None;
+        }
+        let avail_bytes = (st.f_bavail as u128).saturating_mul(st.f_frsize as u128);
+        Some((avail_bytes / (1024 * 1024)) as u64)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let out = std::process::Command::new("df")
+            .arg("-k")
+            .arg(target)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let line = text.lines().nth(1)?;
+        let avail_kib: u64 = line.split_whitespace().nth(3)?.parse().ok()?;
+        Some(avail_kib / 1024)
     }
 }
 
@@ -897,13 +1433,20 @@ pub fn resolve_shelf_books_with_readonly(
     readonly_dirs: &[&Path],
     cache_path: &Path,
 ) -> Vec<ShelfBook> {
-    let mut candidates: Vec<(PathBuf, bool)> = discover_local_books(books_dir)
+    let mut candidates: Vec<(PathBuf, Option<String>, bool)> = discover_local_books(books_dir)
         .into_iter()
-        .map(|p| (p, false))
+        .map(|p| {
+            let folder = p
+                .parent()
+                .filter(|par| *par != books_dir)
+                .and_then(|par| par.file_name())
+                .map(|n| n.to_string_lossy().to_string());
+            (p, folder, false)
+        })
         .collect();
     for dir in readonly_dirs {
         for p in discover_local_books(dir) {
-            candidates.push((p, true));
+            candidates.push((p, None, true));
         }
     }
 
@@ -913,7 +1456,7 @@ pub fn resolve_shelf_books_with_readonly(
     let mut seen_paths = std::collections::HashSet::with_capacity(candidates.len());
     let mut result = Vec::with_capacity(candidates.len());
 
-    for (path, read_only) in candidates {
+    for (path, folder, read_only) in candidates {
         if read_only && path.is_symlink() {
             continue;
         }
@@ -956,6 +1499,7 @@ pub fn resolve_shelf_books_with_readonly(
             author: meta.author,
             chapters_hint: meta.chapters_hint,
             format: meta.format,
+            folder,
             read_only,
         });
     }
@@ -1045,17 +1589,37 @@ pub fn is_supported_book_path(path: &Path) -> bool {
         || lower.ends_with(".azw")
         || lower.ends_with(".txt")
         || lower.ends_with(".md")
+        || lower.ends_with(".markdown")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
 }
 
 pub fn discover_local_books(books_dir: &Path) -> Vec<PathBuf> {
     let Ok(read_dir) = fs::read_dir(books_dir) else {
         return Vec::new();
     };
-    let mut books: Vec<PathBuf> = read_dir
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| is_supported_book_path(path))
-        .collect();
+    let mut books = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_file() && is_supported_book_path(&path) {
+            books.push(path);
+        } else if path.is_dir()
+            && !path.is_symlink()
+            && let Ok(sub_dir) = fs::read_dir(&path)
+        {
+            for sub in sub_dir.flatten() {
+                let sp = sub.path();
+                let sname = sub.file_name().to_string_lossy().to_string();
+                if !sname.starts_with('.') && sp.is_file() && is_supported_book_path(&sp) {
+                    books.push(sp);
+                }
+            }
+        }
+    }
     books.sort();
     books
 }
@@ -1083,6 +1647,7 @@ mod tests {
                 author: None,
                 chapters_hint: 1,
                 format: format.into(),
+                folder: None,
                 read_only: false,
             });
         let mut state: AppState = serde_json::from_str("{}").unwrap();
@@ -1431,5 +1996,150 @@ mod tests {
                 weekday: 2, // Tuesday
             }
         );
+    }
+
+    #[test]
+    fn book_profiles_and_shelf_filter_round_trip() {
+        let mut state = AppState::default();
+        assert!(!state.shelf_grid);
+        assert_eq!(state.shelf_filter, ShelfFilter::All);
+        assert!(ShelfFilter::Books.matches_format("EPUB"));
+        assert!(ShelfFilter::Books.matches_format("MOBI"));
+        assert!(!ShelfFilter::Books.matches_format("PDF"));
+        assert!(!ShelfFilter::Books.matches_format("CBZ"));
+        assert!(ShelfFilter::Pdf.matches_format("PDF"));
+        assert!(ShelfFilter::Comics.matches_format("CBZ"));
+
+        state.record_progress("manga.cbz", 2, 1, 10, 5);
+        state.save_book_profile("manga.cbz", false, true, true, true, "classic", 0);
+        state.shelf_grid = true;
+        state.shelf_filter = ShelfFilter::Comics;
+        state.highlights_current_book_only = true;
+
+        let json = serde_json::to_string(&state).unwrap();
+        let loaded: AppState = serde_json::from_str(&json).unwrap();
+        assert!(loaded.shelf_grid);
+        assert_eq!(loaded.shelf_filter, ShelfFilter::Comics);
+        assert!(loaded.highlights_current_book_only);
+        let p = loaded.progress.get("manga.cbz").unwrap();
+        assert_eq!(p.manga_rtl, Some(true));
+        assert_eq!(p.comic_split_spreads, Some(true));
+        assert_eq!(p.preset.as_deref(), Some("classic"));
+        assert_eq!(p.font_size_delta, Some(0));
+
+        // Legacy state JSON without new fields still deserializes cleanly.
+        let legacy: AppState = serde_json::from_str(
+            r#"{"progress":{"a.epub":{"chapter_index":1,"page_index":0,"total_pages":3,"updated_at":1}}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.shelf_grid);
+        assert_eq!(legacy.shelf_filter, ShelfFilter::All);
+        assert_eq!(legacy.progress["a.epub"].manga_rtl, None);
+    }
+
+    #[test]
+    fn tz_offset_override_formats_and_shifts_clock() {
+        assert_eq!(format_tz_offset(0), "UTC+0");
+        assert_eq!(format_tz_offset(480), "UTC+8");
+        assert_eq!(format_tz_offset(-300), "UTC-5");
+        assert_eq!(format_tz_offset(330), "UTC+5:30");
+
+        set_tz_offset_mins(Some(0));
+        let (h0, _m0) = current_local_hm();
+        set_tz_offset_mins(Some(480));
+        let (h8, _m8) = current_local_hm();
+        assert_eq!(effective_tz_offset_mins(), 480);
+        assert_eq!((h8 + 24 - h0) % 24, 8);
+        set_tz_offset_mins(Some(9999));
+        assert_eq!(effective_tz_offset_mins(), 840);
+        set_tz_offset_mins(None);
+    }
+
+    #[test]
+    fn clear_folio_cache_preserves_books_and_state() {
+        let dir = env::temp_dir().join(format!(
+            "folio_cache_clear_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let cache_dir = dir.join("cache");
+        let books_dir = dir.join("books");
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(&books_dir).unwrap();
+        fs::write(cache_dir.join("abc.json.gz"), b"123456").unwrap();
+        fs::write(cache_dir.join("stale.tmp"), b"99").unwrap();
+        fs::write(dir.join("library_cache.json"), b"{}").unwrap();
+        fs::write(dir.join("state.json"), b"{\"ok\":true}").unwrap();
+        fs::write(books_dir.join("novel.epub"), b"book").unwrap();
+
+        let (count, bytes) = cache_dir_stats(&dir);
+        assert_eq!(count, 3);
+        assert_eq!(bytes, 10);
+
+        let (removed, freed) = clear_folio_cache(&dir);
+        assert_eq!(removed, 3);
+        assert_eq!(freed, 10);
+        assert!(dir.join("state.json").exists());
+        assert!(books_dir.join("novel.epub").exists());
+        assert_eq!(cache_dir_stats(&dir), (0, 0));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_local_books_scans_one_level_subfolders_and_tracks_finished_status() {
+        let dir = env::temp_dir().join(format!(
+            "folio_subfolder_test_{}_{}",
+            std::process::id(),
+            unix_now_secs()
+        ));
+        let books_dir = dir.join("books");
+        let sub_dir = books_dir.join("novels");
+        let cache_path = dir.join("library_cache.json");
+        fs::create_dir_all(&sub_dir).unwrap();
+        fs::write(books_dir.join("root.txt"), "书名：根目录书\n\n正文。").unwrap();
+        fs::write(sub_dir.join("sub.txt"), "书名：子目录书\n\n正文。").unwrap();
+
+        let books = resolve_shelf_books(&books_dir, &cache_path);
+        assert_eq!(books.len(), 2);
+        let root_b = books.iter().find(|b| b.title == "根目录书").unwrap();
+        let sub_b = books.iter().find(|b| b.title == "子目录书").unwrap();
+        assert_eq!(root_b.folder, None);
+        assert_eq!(sub_b.folder.as_deref(), Some("novels"));
+
+        let mut state = AppState::default();
+        assert!(state.toggle_book_finished(&sub_b.book_id, 5));
+        assert!(ShelfFilter::Finished.matches_book("TXT", Some(10), true));
+        assert!(!ShelfFilter::Reading.matches_book("TXT", Some(10), true));
+        assert!(ShelfFilter::Unread.matches_book("TXT", None, false));
+        assert!(!state.toggle_book_finished(&sub_b.book_id, 5));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_highlights_markdown_supports_english_ui_lang() {
+        let mut state = AppState {
+            ui_lang: UiLang::En,
+            ..AppState::default()
+        };
+        assert!(
+            state
+                .export_highlights_markdown()
+                .contains("# Folio Highlights")
+        );
+        state.add_highlight_block(
+            "a.epub",
+            "Sample",
+            "Chapter 1",
+            0,
+            2,
+            Some(3),
+            "Quiet pages.".into(),
+        );
+        let md = state.export_highlights_markdown();
+        assert!(md.contains("## Sample"));
+        assert!(md.contains("> Quiet pages."));
+        assert!(!md.contains("书摘"));
     }
 }

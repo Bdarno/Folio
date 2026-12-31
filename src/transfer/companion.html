@@ -84,7 +84,7 @@
 </head>
 <body>
 <main>
-  <header><h1>Folio · 素笺</h1><span class="meta" id="connection">正在连接…</span></header>
+  <header><h1>Folio · 素笺</h1><div class="actions"><span class="meta" id="connection">正在连接…</span><button type="button" class="pill" id="langBtn">EN</button></div></header>
   <nav aria-label="无线伴侣">
     <button aria-controls="shelf" aria-pressed="true">文件</button>
     <button aria-controls="search" aria-pressed="false">搜索</button>
@@ -524,8 +524,53 @@ onSave('standby','standby',() => ({
   mode:$('standbyMode').value, wallpaper:$('standbyWallpaper').value,
   quote:$('standbyQuote').value, source:$('standbySource').value
 }));
-loadConfig().catch(e => { $('connection').textContent = '未连接'; warn(e); });
+const I18N_EN = {
+  '文件':'Files','搜索':'Search','书摘':'Notes','设置':'Settings',
+  '上传到 Kindle':'Upload to Kindle',
+  '选择或拖入书籍、字体和壁纸，每个文件最多 128 MB':'Drop or pick books, fonts, or wallpapers (up to 128 MB each)',
+  '选择文件':'Choose Files','传输进度':'Uploads','设备文件管理':'Device Files','刷新':'Refresh',
+  '当前书籍':'Current Book','搜书':'Search','查词':'Dict','我的书摘':'Highlights','导出 Markdown':'Export Markdown',
+  '阅读排版':'Typography','排版预设':'Preset','纸书经典':'Classic','清爽通读':'Crisp','大字护眼':'Large',
+  '字号':'Font Size','行距':'Line Height','保存':'Save','无线伴侣 · 已连接':'Companion · Connected',
+  '无线伴侣 · 独立服务':'Companion · Standalone','未连接':'Offline','正在读取文件…':'Loading files…',
+  '壁纸存入共享 sleepwall（与 VoyagerOS 共用）':'Save wallpapers to shared sleepwall (VoyagerOS)',
+  '搜索后可直接跳到 Kindle 上的对应章节。':'Tap a result to jump directly on your Kindle.',
+  '独立服务可搜索当前书籍，打开阅读器后可跳转。':'Standalone server searches the active book.',
+  '保存中…':'Saving…','已同步到 Kindle':'Synced to Kindle','已保存，下次打开时生效':'Saved for next launch'
+};
+let uiLang = localStorage.getItem('folio_lang') || '';
+function applyCompanionLang(lang) {
+  uiLang = lang === 'en' ? 'en' : 'zh';
+  document.documentElement.lang = uiLang === 'en' ? 'en' : 'zh-CN';
+  const btn = $('langBtn');
+  if (btn) btn.textContent = uiLang === 'en' ? '中文' : 'EN';
+  const h1 = document.querySelector('header h1');
+  if (h1) h1.textContent = uiLang === 'en' ? 'Folio Companion' : 'Folio · 素笺';
+  if (uiLang === 'en') {
+    document.querySelectorAll('nav button, h2, .drop .hint, #choose, #reload, #searchForm button, #dictBtn, #notes a, label.setting span, fieldset label.setting, option, #queuePanel h2').forEach(el => {
+      if (el.children.length === 0) {
+        const key = (el.dataset.zhText || el.textContent).trim();
+        if (!el.dataset.zhText) el.dataset.zhText = key;
+        if (I18N_EN[key]) el.textContent = I18N_EN[key];
+      }
+    });
+    const q = $('query'); if (q) q.placeholder = 'Search book text or dictionary term';
+  } else {
+    document.querySelectorAll('[data-zh-text]').forEach(el => { el.textContent = el.dataset.zhText; });
+    const q = $('query'); if (q) q.placeholder = '输入书中的词句或词典词条';
+  }
+}
+if ($('langBtn')) {
+  $('langBtn').onclick = () => {
+    const next = uiLang === 'en' ? 'zh' : 'en';
+    localStorage.setItem('folio_lang', next);
+    applyCompanionLang(next);
+  };
+}
+if (uiLang === 'en') applyCompanionLang('en');
+loadConfig().catch(e => { $('connection').textContent = uiLang === 'en' ? 'Offline' : '未连接'; warn(e); });
 refreshBooks();
+api('books').then(d => { if (!localStorage.getItem('folio_lang') && d && d.ui_lang) applyCompanionLang(d.ui_lang); }).catch(() => {});
 </script>
 </body>
 </html>

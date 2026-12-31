@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title data-zh="Folio · 素笺 — Kindle Voyage 原生 Rust 墨水屏阅读器" data-en="Folio — Native Rust E-Ink Reader for Kindle Voyage">Folio · 素笺 — Kindle Voyage 原生 Rust 墨水屏阅读器</title>
-<meta name="description" content="Folio（素笺）是面向 Kindle Voyage 的纯 Rust 原生墨水屏阅读器：2.0 MB 静态单文件、1 秒无缝退原厂、纸书级中文排版、无线伴侣传书与 StarDict 离线词典。">
+<meta name="description" content="Folio（素笺）是面向 Kindle Voyage 的纯 Rust 原生墨水屏阅读器：2.4 MB 静态单文件、1 秒无缝退原厂、3 级合集目录、学术 PDF、全书搜索、内置 Wi-Fi 管理与中英双语界面。">
 <link rel="icon" href="assets/img/icon-96.png" sizes="96x96" type="image/png">
 <link rel="icon" href="assets/img/icon-32.png" sizes="32x32" type="image/png">
 <link rel="apple-touch-icon" href="assets/img/icon-180.png">
@@ -94,19 +94,20 @@
 
       <div class="cta-row">
         <button class="btn btn-primary" type="button" data-open-sheet="sheet-install" data-zh="↓ 安装与部署" data-en="↓ Install Guide">↓ 安装与部署</button>
-        <a class="btn" href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener" data-zh="✦ 在 GitHub 上给个 Star" data-en="✦ Star on GitHub">✦ 在 GitHub 上给个 Star</a>
+        <a class="btn" href="https://github.com/Bdarno/Folio/releases" target="_blank" rel="noopener" data-zh="↓ 下载 Release 包" data-en="↓ Download Release">↓ 下载 Release 包</a>
+        <a class="btn" href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener" data-zh="✦ Star on GitHub" data-en="✦ Star on GitHub">✦ Star on GitHub</a>
       </div>
 
       <ul class="facts-line">
-        <li data-zh="2.0 MB 零 C 依赖" data-en="2.0 MB Zero-C Binary">2.0 MB 零 C 依赖</li>
+        <li data-zh="2.4 MB 零 C 依赖" data-en="2.4 MB Zero-C Binary">2.4 MB 零 C 依赖</li>
+        <li data-zh="内置 Wi-Fi &amp; 中英双语" data-en="Built-in Wi-Fi &amp; ZH/EN">内置 Wi-Fi &amp; 中英双语</li>
         <li data-zh="1 秒秒退原厂" data-en="~1s Instant Exit">1 秒秒退原厂</li>
-        <li data-zh="扫码传书 &amp; 离线词典" data-en="QR Transfer &amp; StarDict">扫码传书 &amp; 离线词典</li>
       </ul>
 
       <nav class="signpost" aria-label="Quick sheets">
         <button class="sign-btn" type="button" data-open-sheet="sheet-install" data-zh="• 安装教程" data-en="• Install steps">• 安装教程</button>
         <button class="sign-btn" type="button" data-open-sheet="sheet-features" data-zh="• 功能与规格" data-en="• Features &amp; specs">• 功能与规格</button>
-        <button class="sign-btn" type="button" data-open-sheet="sheet-changelog" data-zh="• 更新日志 v0.1.0" data-en="• Changelog v0.1.0">• 更新日志 v0.1.0</button>
+        <button class="sign-btn" type="button" data-open-sheet="sheet-changelog" data-zh="• 更新日志 v0.2.0" data-en="• Changelog v0.2.0">• 更新日志 v0.2.0</button>
         <a class="sign-btn" href="https://github.com/Bdarno/Folio" target="_blank" rel="noopener" data-zh="• GitHub 源码" data-en="• Source code">• GitHub 源码</a>
       </nav>
     </div>
@@ -227,23 +228,23 @@ make package-kindle</code></pre>
       <div class="feat-grid">
         <div class="feat-card">
           <span class="feat-tag tag-coral">01 / HARDWARE</span>
-          <h3 data-zh="纯 Rust 零 C 驱动" data-en="Zero-C Rust Driver">纯 Rust 零 C 驱动</h3>
-          <p data-zh="2.0 MB 静态二进制，直连 /dev/fb0 非黑闪 GC16 局刷、PagePress 压感键、DRV2667 震动与翻盖休眠，EVIOCGRAB 独占触控。" data-en="2.0 MB static binary driving /dev/fb0 GC16 refresh, PagePress haptics, Hall sleep, and EVIOCGRAB touch.">2.0 MB 静态二进制，直连 <code>/dev/fb0</code> 非黑闪 GC16 局刷、PagePress 压感键、DRV2667 震动与翻盖休眠，<code>EVIOCGRAB</code> 独占触控。</p>
+          <h3 data-zh="纯 Rust 零 C · 完整系统控制" data-en="Zero-C Rust · System Controls">纯 Rust 零 C · 完整系统控制</h3>
+          <p data-zh="2.4 MB 静态二进制，直连 /dev/fb0 GC16 局刷、PagePress 防误触锁定与三档灵敏度、DRV2667 三档震动、一键省电模式、时区校准与安全重启。" data-en="2.4 MB static binary with /dev/fb0 GC16, PagePress lock &amp; sensitivity, 3-level haptics, Eco mode, timezone calibration, and safe reboot.">2.4 MB 静态二进制，直连 <code>/dev/fb0</code> GC16 局刷、PagePress 防误触锁定与三档灵敏度、DRV2667 三档震动、一键省电模式、时区校准与安全重启。</p>
         </div>
         <div class="feat-card">
           <span class="feat-tag tag-cobalt">02 / TYPOGRAPHY</span>
-          <h3 data-zh="纸书排版 · 8 大格式" data-en="CJK Typesetting · 8 Formats">纸书排版 · 8 大格式</h3>
-          <p data-zh="ttf-parser 按需光栅化（18–40 MB RSS），标点挤压/避头尾、中文选字器与跨字库补字；支持 EPUB/PDF/CBZ/MOBI/AZW3/FB2/TXT/MD。" data-en="On-demand ttf-parser (18–40 MB RSS), optical CJK spacing, visual font picker, fallback chaining, and 8 ebook formats."><code>ttf-parser</code> 按需光栅化（18–40 MB RSS），标点挤压/避头尾、中文选字器与跨字库补字；支持 EPUB/PDF/CBZ/MOBI/AZW3/FB2/TXT/MD。</p>
+          <h3 data-zh="3 级合集目录 · 学术 PDF &amp; 漫画" data-en="3-Level TOC · PDF &amp; Manga">3 级合集目录 · 学术 PDF &amp; 漫画</h3>
+          <p data-zh="按需光栅化（18–40 MB RSS）、合集折叠目录、双栏学术 PDF 与图表点击放大、漫画双页自动拆分与日漫 RTL、已摘录边线与逐句摘录。" data-en="On-demand ttf-parser, collapsible anthology TOC, two-column PDF + image lightbox, manga spread split/RTL, highlight margin bars &amp; sentence excerpts.">按需光栅化（18–40 MB RSS）、合集折叠目录、双栏学术 PDF 与图表点击放大、漫画双页自动拆分与日漫 RTL、已摘录边线与逐句摘录。</p>
         </div>
         <div class="feat-card">
           <span class="feat-tag tag-mint">03 / COMPANION</span>
-          <h3 data-zh="无线伴侣 · 离线词典" data-en="QR Companion &amp; StarDict">无线伴侣 · 离线词典</h3>
-          <p data-zh="自动放行 wlan0 8088 端口，实时 Wi-Fi 状态开关；手机扫码传书、搜全书、批注书摘、StarDict 离线查词与 5 栏文件管理。" data-en="Auto-opens port 8088 on wlan0 with live Wi-Fi toggle, phone QR upload, search, annotations, and StarDict lookup.">自动放行 <code>wlan0</code> <code>8088</code> 端口，实时 Wi-Fi 状态开关；手机扫码传书、搜全书、批注书摘、StarDict 离线查词与 5 栏文件管理。</p>
+          <h3 data-zh="内置 Wi-Fi 管理 · 中英双语伴侣" data-en="Wi-Fi Manager · Bilingual Sync">内置 Wi-Fi 管理 · 中英双语伴侣</h3>
+          <p data-zh="机内直接扫描并输入密码连 Wi-Fi；手机扫码传书、搜全书、批注导出 Markdown，全界面与伴侣页支持中文/English 实时切换。" data-en="Scan and join Wi-Fi right on device with a full password keyboard; QR sync, StarDict lookup, and live ZH/EN switching across app and web UI.">机内直接扫描并输入密码连 Wi-Fi；手机扫码传书、搜全书、批注导出 Markdown，全界面与伴侣页支持中文/English 实时切换。</p>
         </div>
         <div class="feat-card">
-          <span class="feat-tag tag-berry">04 / DUAL-BOOT</span>
-          <h3 data-zh="休眠美学 · 双系统共存" data-en="Sleep Art &amp; VoyagerOS">休眠美学 · 双系统共存</h3>
-          <p data-zh="3 张纯灰阶不透明水墨壁纸 + 每日书摘日历看板，零改分区；可一键切入 VoyagerOS（Android 8.1）运行微信读书。" data-en="3 opaque ink wallpapers + daily quote dashboard, zero partition edits, and one-tap VoyagerOS (Android 8.1) handoff.">3 张纯灰阶不透明水墨壁纸 + 每日书摘日历看板，零改分区；可一键切入 VoyagerOS（Android 8.1）运行微信读书。</p>
+          <span class="feat-tag tag-berry">04 / LIBRARY &amp; DUAL-BOOT</span>
+          <h3 data-zh="封面墙 · 子目录 · VoyagerOS" data-en="Cover Wall · Folders · Android">封面墙 · 子目录 · VoyagerOS</h3>
+          <p data-zh="3×2 精装封面墙、一级子目录分类、书架搜索与阅读状态筛选，一键直切 VoyagerOS（Android 8.1）运行微信读书。" data-en="3×2 hardcover cover wall, 1-level subfolder grouping, shelf search, read status filter, and one-tap VoyagerOS handoff.">3×2 精装封面墙、一级子目录分类、书架搜索与阅读状态筛选，一键直切 VoyagerOS（Android 8.1）运行微信读书。</p>
         </div>
       </div>
 
@@ -254,7 +255,7 @@ make package-kindle</code></pre>
         </details>
         <details>
           <summary data-zh="怎么连接新的 Wi-Fi 输入密码？" data-en="How to connect a new Wi-Fi?">怎么连接新的 Wi-Fi 输入密码？</summary>
-          <p data-zh="1 秒退回原厂连一次新 Wi-Fi 即可；已保存网络可直接在 Folio「无线伴侣」底部一键开关与刷新。" data-en="Exit to stock Home (~1s) once to enter passwords. Saved networks can be toggled right inside Wireless Companion.">1 秒退回原厂连一次新 Wi-Fi 即可；已保存网络可直接在 Folio「无线伴侣」底部一键开关与刷新。</p>
+          <p data-zh="无需退出原厂：直接在菜单「系统 → Wi-Fi」扫描附近网络，使用内置带大小写与符号键的屏上密码键盘即可连接或忘记网络。" data-en="No need to exit: open Menu → System → Wi-Fi to scan, join with the full Shift/Symbol keyboard, or forget saved networks.">无需退出原厂：直接在菜单「系统 → Wi-Fi」扫描附近网络，使用内置带大小写与符号键的屏上密码键盘即可连接或忘记网络。</p>
         </details>
         <details>
           <summary data-zh="如何彻底卸载？" data-en="How to uninstall?">如何彻底卸载？</summary>
@@ -269,16 +270,16 @@ make package-kindle</code></pre>
 <div id="sheet-changelog" class="sheet-backdrop" role="dialog" aria-modal="true" aria-labelledby="sheet-changelog-title">
   <div class="sheet">
     <div class="sheet-head">
-      <h2 id="sheet-changelog-title" data-zh="更新日志 · v0.1.0" data-en="Changelog · v0.1.0">更新日志 · v0.1.0</h2>
+      <h2 id="sheet-changelog-title" data-zh="更新日志 · v0.2.0" data-en="Changelog · v0.2.0">更新日志 · v0.2.0</h2>
       <button class="sheet-close" type="button" data-close-sheet aria-label="Close">×</button>
     </div>
     <div class="sheet-body">
       <p style="margin:0;font-size:13px;color:var(--g3);font-family:var(--mono)">2026-12-30 · Kindle Voyage (7th gen, FW 5.13.6)</p>
       <ul class="changelog-list">
-        <li data-zh="2.0 MB 纯 Rust 静态 ARMv7 单文件，直连 /dev/fb0 非黑闪 GC16 局刷、fsr_keypad 与 DRV2667 压电点震。" data-en="2.0 MB static ARMv7 binary with /dev/fb0 GC16 partial refresh, fsr_keypad, and DRV2667 haptics.">2.0 MB 纯 Rust 静态 ARMv7 单文件，直连 <code>/dev/fb0</code> 非黑闪 GC16 局刷、<code>fsr_keypad</code> 与 DRV2667 压电点震。</li>
-        <li data-zh="ttf-parser 按需光栅化（18–40 MB RSS）、可视化中文选字器与跨字库懒加载补字（解决韩文与 ❀ 等装饰符号）。" data-en="On-demand ttf-parser (18–40 MB RSS), visual font picker, and lazy fallback for Hangul and ornaments."><code>ttf-parser</code> 按需光栅化（18–40 MB RSS）、可视化中文选字器与跨字库懒加载补字（解决韩文与 <code>❀</code> 等装饰符号）。</li>
-        <li data-zh="快速挂起 + EVIOCGRAB 实现 1 秒无缝退原厂；目录及全部列表支持上下/左右滑动整页翻页。" data-en="Fast suspend + EVIOCGRAB for ~1s instant exit; vertical and horizontal swipe paging across all lists.">快速挂起 + <code>EVIOCGRAB</code> 实现 1 秒无缝退原厂；目录及全部列表支持上下/左右滑动整页翻页。</li>
-        <li data-zh="无线伴侣自动放行 wlan0 8088 端口并内置实时 Wi-Fi 状态/开关；支持 3 张全屏不透明纯灰阶水墨壁纸。" data-en="Wireless Companion auto-opens port 8088 with live Wi-Fi toggle; ships 3 opaque grayscale ink wallpapers.">无线伴侣自动放行 <code>wlan0</code> <code>8088</code> 端口并内置实时 Wi-Fi 状态/开关；支持 3 张全屏不透明纯灰阶水墨壁纸。</li>
+        <li data-zh="内置 Wi-Fi 管理（扫描/连接/忘记/大小写符号键盘）、一键 Eco 省电、压感防误触锁定与三档灵敏度、DRV2667 三档震动、时区校准与两步确认安全重启。" data-en="Built-in Wi-Fi Manager, Eco Mode, PagePress lock &amp; sensitivity, 3-level DRV2667 haptics, live timezone calibration, and 2-step safe reboot.">内置 Wi-Fi 管理（扫描/连接/忘记/大小写符号键盘）、一键 Eco 省电、压感防误触锁定与三档灵敏度、DRV2667 三档震动、时区校准与两步确认安全重启。</li>
+        <li data-zh="完整中英双语体验：阅读器全界面、待机看板、字体风格提示、无线伴侣网页与 Markdown 导出全部支持 中文 / English。" data-en="Full Chinese/English UI across reader views, standby card, font hints, wireless companion web app, and Markdown export.">完整中英双语体验：阅读器全界面、待机看板、字体风格提示、无线伴侣网页与 Markdown 导出全部支持 中文 / English。</li>
+        <li data-zh="3 级合集折叠目录、双栏学术 PDF 与 FlateDecode 图表、全书搜索、插图点击放大、已摘录铅笔边线与逐句精简摘录。" data-en="3-level collapsible anthology TOC, academic two-column PDF + figures, full-book search, image lightbox, highlight margin bars, and sentence-level excerpts.">3 级合集折叠目录、双栏学术 PDF 与 FlateDecode 图表、全书搜索、插图点击放大、已摘录铅笔边线与逐句精简摘录。</li>
+        <li data-zh="书架 3×2 封面墙、一级子目录分组、书架搜索、已读/在读/未读筛选与书籍详情卡；GitHub Actions 自动发布 ARMv7 Release 安装包。" data-en="3×2 cover wall, subfolder grouping, shelf search, read-status filters, book detail card, and automated GitHub Release zip builds.">书架 3×2 封面墙、一级子目录分组、书架搜索、已读/在读/未读筛选与书籍详情卡；GitHub Actions 自动发布 ARMv7 Release 安装包。</li>
       </ul>
     </div>
   </div>

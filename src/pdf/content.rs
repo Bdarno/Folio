@@ -21,12 +21,17 @@ pub(super) struct Line {
     pub gaps: Vec<(usize, ObjectIdentifier)>,
     pub bold: bool,
     pub x: f32,
+    pub y: f32,
+    pub font_size: f32,
 }
 
 #[derive(Default)]
 pub(super) struct PageContent {
     pub lines: Vec<Line>,
     pub image: Option<ImageSource>,
+    pub images: Vec<(ImageSource, bool)>,
+    pub page_width: f32,
+    pub page_height: f32,
 }
 
 pub(super) fn extract(
@@ -35,6 +40,7 @@ pub(super) fn extract(
     file: &[u8],
     path: &Path,
 ) -> io::Result<PageContent> {
+    let (page_width, page_height) = page.base_dimensions();
     let mut data = Vec::new();
     match page.raw().get::<Object>("Contents") {
         Some(Object::Stream(stream)) => decode(&stream, &mut data)?,
@@ -44,13 +50,23 @@ pub(super) fn extract(
                 data.push(b' ');
             }
         }
-        _ => return Ok(PageContent::default()),
+        _ => {
+            return Ok(PageContent {
+                page_width,
+                page_height,
+                ..PageContent::default()
+            });
+        }
     }
     let mut ctx = Context {
         fonts,
         file,
         path,
-        output: PageContent::default(),
+        output: PageContent {
+            page_width,
+            page_height,
+            ..PageContent::default()
+        },
         remaining: 2 * MAX_STREAM,
     };
     ctx.read(&data, page.resources(), 0)?;
@@ -81,20 +97,32 @@ impl Context<'_> {
         let mut saved = Vec::new();
         while let Some(op) = ops.next() {
             match op {
-                Op::SaveState(_) if saved.len() < 128 => saved.push(state.font.clone()),
+                Op::SaveState(_) if saved.len() < 128 => {
+                    saved.push((state.font.clone(), state.font_size, state.text_scale_y));
+                }
                 Op::RestoreState(_) => {
-                    if let Some(font) = saved.pop() {
+                    if let Some((font, font_size, scale_y)) = saved.pop() {
                         state.font = font;
+                        state.font_size = font_size;
+                        state.text_scale_y = scale_y;
                     }
                 }
-                Op::TextFont(f) => state.font = self.fonts.get(resources, f.0)?,
+                Op::TextFont(f) => {
+                    state.font = self.fonts.get(resources, f.0)?;
+                    state.font_size = f.1.as_f32().abs();
+                }
                 Op::BeginText(_) => {
                     state.x = 0.0;
                     state.y = 0.0;
+                    state.text_scale_y = 1.0;
                 }
                 Op::EndText(_) => self.end_line(&mut state)?,
                 Op::SetTextMatrix(m) => {
                     let (x, y) = (m.4.as_f32(), m.5.as_f32());
+                    let scale_y = m.2.as_f32().hypot(m.3.as_f32());
+                    if scale_y > 0.01 {
+                        state.text_scale_y = scale_y;
+                    }
                     if (y - state.y).abs() > 0.5 || x < state.x - 1.0 {
                         self.end_line(&mut state)?;
                     }
@@ -148,8 +176,30 @@ impl Context<'_> {
                         continue;
                     };
                     match obj.dict().get::<Name>("Subtype").as_deref() {
-                        Some(b"Image") if self.output.image.is_none() => {
-                            self.output.image = self.jpeg_page(&obj);
+                        Some(b"Image") => {
+                            if let Some((src, is_figure)) = self.jpeg_page(&obj) {
+                                if self.output.image.is_none() {
+                                    self.output.image = Some(src.clone());
+                                }
+                                if is_figure && self.output.images.len() < 4 {
+                                    let dup = self.output.images.iter().any(|(existing, _)| {
+                                        matches!(
+                                            (existing, &src),
+                                            (
+                                                ImageSource::PdfPage { offset: a, .. },
+                                                ImageSource::PdfPage { offset: b, .. }
+                                            ) if a == b
+                                        )
+                                    });
+                                    if !dup {
+                                        self.output.images.push((src, true));
+                                    }
+                                }
+                            } else if self.output.images.len() < 4
+                                && let Some(src) = self.flate_figure(&obj)
+                            {
+                                self.output.images.push((src, false));
+                            }
                         }
                         Some(b"Form") if depth < 6 => {
                             self.end_line(&mut state)?;
@@ -188,7 +238,7 @@ impl Context<'_> {
         Ok(())
     }
 
-    fn jpeg_page(&self, image: &Stream<'_>) -> Option<ImageSource> {
+    fn jpeg_page(&self, image: &Stream<'_>) -> Option<(ImageSource, bool)> {
         if image.filters().as_slice() != [Filter::DctDecode] {
             return None;
         }
@@ -206,24 +256,166 @@ impl Context<'_> {
         if usize::from(info.width) * usize::from(info.height) > 16_000_000 {
             return None;
         }
-        Some(ImageSource::PdfPage {
-            path: self.path.to_owned(),
-            offset: offset as u64,
-            len: raw.len(),
-        })
+        let is_figure = info.width >= 80 && info.height >= 80;
+        Some((
+            ImageSource::PdfPage {
+                path: self.path.to_owned(),
+                offset: offset as u64,
+                len: raw.len(),
+            },
+            is_figure,
+        ))
+    }
+
+    fn flate_figure(&self, image: &Stream<'_>) -> Option<ImageSource> {
+        if image.filters().as_slice() != [Filter::FlateDecode] {
+            return None;
+        }
+        let dict = image.dict();
+        let w: usize = dict.get::<i64>("Width")?.try_into().ok()?;
+        let h: usize = dict.get::<i64>("Height")?.try_into().ok()?;
+        let bpc = dict.get::<i64>("BitsPerComponent").unwrap_or(8);
+        if bpc != 8 || !(80..=2400).contains(&w) || !(80..=2400).contains(&h) || w * h > 4_000_000 {
+            return None;
+        }
+        let channels: usize = match dict.get::<Name>("ColorSpace").as_deref() {
+            Some(b"DeviceGray") => 1,
+            Some(b"DeviceRGB") => 3,
+            _ => return None,
+        };
+        let mut raw = Vec::new();
+        decode(image, &mut raw).ok()?;
+        let row_bytes = w.checked_mul(channels)?;
+        let predictor = dict
+            .get::<Dict>("DecodeParms")
+            .and_then(|d| d.get::<i64>("Predictor"))
+            .unwrap_or(1);
+        let unpredicted = unpredict_bitmap(&raw, w, h, channels, row_bytes, predictor)?;
+        let mut gray = Vec::with_capacity(w * h);
+        if channels == 1 {
+            gray.extend_from_slice(&unpredicted[..w * h]);
+        } else {
+            for px in unpredicted[..w * h * 3].as_chunks::<3>().0 {
+                let lum = (77u32 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32) >> 8;
+                gray.push(lum as u8);
+            }
+        }
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, w as u32, h as u32);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().ok()?;
+            writer.write_image_data(&gray).ok()?;
+        }
+        Some(ImageSource::Embedded(png_bytes))
     }
 }
 
-#[derive(Default)]
+fn unpredict_bitmap(
+    raw: &[u8],
+    _w: usize,
+    h: usize,
+    channels: usize,
+    row_bytes: usize,
+    predictor: i64,
+) -> Option<Vec<u8>> {
+    if predictor <= 1 {
+        return (raw.len() >= row_bytes * h).then(|| raw[..row_bytes * h].to_vec());
+    }
+    if predictor == 2 {
+        if raw.len() < row_bytes * h {
+            return None;
+        }
+        let mut out = raw[..row_bytes * h].to_vec();
+        for y in 0..h {
+            let row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+            for x in channels..row_bytes {
+                row[x] = row[x].wrapping_add(row[x - channels]);
+            }
+        }
+        return Some(out);
+    }
+    if (10..=15).contains(&predictor) {
+        let stride = row_bytes + 1;
+        if raw.len() < stride * h {
+            return None;
+        }
+        let mut out = vec![0u8; row_bytes * h];
+        for y in 0..h {
+            let filter = raw[y * stride];
+            let src = &raw[y * stride + 1..(y + 1) * stride];
+            let (prev_slice, cur_slice) = out.split_at_mut(y * row_bytes);
+            let prev_row = if y > 0 {
+                &prev_slice[(y - 1) * row_bytes..]
+            } else {
+                &[]
+            };
+            let dst = &mut cur_slice[..row_bytes];
+            for x in 0..row_bytes {
+                let left = if x >= channels { dst[x - channels] } else { 0 };
+                let up = if !prev_row.is_empty() { prev_row[x] } else { 0 };
+                let up_left = if !prev_row.is_empty() && x >= channels {
+                    prev_row[x - channels]
+                } else {
+                    0
+                };
+                let val = match filter {
+                    0 => src[x],
+                    1 => src[x].wrapping_add(left),
+                    2 => src[x].wrapping_add(up),
+                    3 => src[x].wrapping_add(((left as u16 + up as u16) / 2) as u8),
+                    4 => src[x].wrapping_add(paeth_predictor(left, up, up_left)),
+                    _ => return None,
+                };
+                dst[x] = val;
+            }
+        }
+        return Some(out);
+    }
+    None
+}
+
+fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
+    let p = a as i32 + b as i32 - c as i32;
+    let pa = (p - a as i32).abs();
+    let pb = (p - b as i32).abs();
+    let pc = (p - c as i32).abs();
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
 struct TextState<'a> {
     line: Line,
     font: Rc<Font>,
+    font_size: f32,
+    text_scale_y: f32,
     x: f32,
     y: f32,
     // ActualText replaces the whole marked sequence, even if it has many Tj
     // operators or nested spans. Delay insertion until after positioning.
     replace_depth: usize,
     replacement: Option<PdfString<'a>>,
+}
+
+impl Default for TextState<'_> {
+    fn default() -> Self {
+        Self {
+            line: Line::default(),
+            font: Rc::default(),
+            font_size: 0.0,
+            text_scale_y: 1.0,
+            x: 0.0,
+            y: 0.0,
+            replace_depth: 0,
+            replacement: None,
+        }
+    }
 }
 
 impl<'a> TextState<'a> {
@@ -248,6 +440,8 @@ impl<'a> TextState<'a> {
     fn show(&mut self, bytes: &[u8]) -> io::Result<()> {
         if self.line.text.is_empty() {
             self.line.x = self.x;
+            self.line.y = self.y;
+            self.line.font_size = self.font_size * self.text_scale_y;
             self.line.bold = self.font.bold;
         }
         if self.replace_depth == 0 {

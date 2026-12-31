@@ -303,7 +303,7 @@ fn resume_book(state: &AppState, books_dir: &Path) -> (Book, String) {
             || extra_dirs.iter().any(|dir| shelf_id(path, dir).is_some());
         if allowed
             && path.metadata().is_ok_and(|m| m.len() > 0)
-            && let Ok(book) = Book::from_file(path)
+            && let Ok(book) = Book::from_file_cached(path, Path::new("folio/cache"))
             && !book.chapters.is_empty()
         {
             return (book, id.to_owned());
@@ -349,7 +349,10 @@ fn build_app(opts: &CliOptions) -> io::Result<App> {
     }
 
     let (book, book_id) = match &opts.book_path {
-        Some(path) => (Book::from_file(path)?, path.display().to_string()),
+        Some(path) => (
+            Book::from_file_cached(path, Path::new("folio/cache"))?,
+            path.display().to_string(),
+        ),
         None => resume_book(&state, Path::new(DEFAULT_BOOKS_DIR)),
     };
 
@@ -526,7 +529,9 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
     };
     display.set_partial_waveform(app.state.partial_waveform);
     let mut haptic = hal::kindle::KindleHaptic::default();
-    haptic.set_enabled(app.state.haptic_enabled);
+    haptic.set_strength(app.state.effective_haptic_strength());
+    let _ = controls.set_pagepress_sensitivity(app.state.pagepress_sensitivity);
+    let _ = controls.set_pagepress_locked(app.state.pagepress_locked);
     display.flush(&canvas, RefreshMode::Full)?;
     haptic.pulse(15)?;
 
@@ -575,7 +580,16 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
                 prev_prevent_ss = prevent_ss;
             }
             display.set_partial_waveform(app.state.partial_waveform);
-            haptic.set_enabled(app.state.haptic_enabled);
+            if let Some(hs) = app.take_pending_haptic_strength() {
+                haptic.set_strength(hs);
+            }
+            if let Some(sens) = app.take_pending_pagepress_sensitivity() {
+                let _ = controls.set_pagepress_sensitivity(sens);
+            }
+            if let Some(locked) = app.take_pending_pagepress_locked() {
+                let _ = controls.set_pagepress_locked(locked);
+            }
+            haptic.set_strength(app.state.effective_haptic_strength());
             let idle_secs = last_activity.elapsed().as_secs();
             let timeout_ms =
                 app.recommended_poll_timeout_ms(idle_secs, input.has_pending_gesture());
@@ -630,6 +644,21 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
                     let _ = transfer::set_wifi_enabled(wifi_on);
                     need_sync = true;
                 }
+                if let Some(hs) = app.take_pending_haptic_strength() {
+                    haptic.set_strength(hs);
+                }
+                if let Some(sens) = app.take_pending_pagepress_sensitivity() {
+                    let _ = controls.set_pagepress_sensitivity(sens);
+                }
+                if let Some(locked) = app.take_pending_pagepress_locked() {
+                    let _ = controls.set_pagepress_locked(locked);
+                }
+                if app.take_pending_reboot() {
+                    let frame = ui::render_rebooting(app.state.ui_lang, &mut app.font);
+                    let _ = display.flush(&frame, RefreshMode::Full);
+                    let _ = controls.reboot_device();
+                    return Ok(());
+                }
                 if let Some(mode) = mode {
                     if !now_standby {
                         haptic.pulse(15)?;
@@ -666,7 +695,7 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
             } else if let Some(mode) = app.poll_transfer_updates() {
                 last_activity = std::time::Instant::now();
                 display.set_partial_waveform(app.state.partial_waveform);
-                haptic.set_enabled(app.state.haptic_enabled);
+                haptic.set_strength(app.state.effective_haptic_strength());
                 app.device_status = controls.status();
                 let frame = app.render();
                 display.flush(&frame, mode)?;
@@ -698,7 +727,7 @@ fn run_kindle(opts: CliOptions) -> io::Result<()> {
         input.set_suspended(false);
         let _ = controls.set_prevent_screensaver(false);
         if app.handoff_voyageros {
-            let frame = ui::render_handoff_launching(&mut app.font);
+            let frame = ui::render_handoff_launching_lang(app.state.ui_lang, &mut app.font);
             let _ = display.flush(&frame, RefreshMode::Full);
             std::process::exit(app::EXIT_CODE_HANDOFF_VOYAGEROS);
         }

@@ -51,6 +51,14 @@ impl StandbyCard {
     }
 
     pub fn default_for_reading(book_title: Option<&str>, progress_pct: Option<u8>) -> Self {
+        Self::default_for_reading_lang(book_title, progress_pct, crate::storage::UiLang::Zh)
+    }
+
+    pub fn default_for_reading_lang(
+        book_title: Option<&str>,
+        progress_pct: Option<u8>,
+        lang: crate::storage::UiLang,
+    ) -> Self {
         const CN_MONTHS: [&str; 12] = [
             "一月",
             "二月",
@@ -65,6 +73,20 @@ impl StandbyCard {
             "十一月",
             "十二月",
         ];
+        const EN_MONTHS: [&str; 12] = [
+            "January",
+            "February",
+            "March",
+            "April",
+            "May",
+            "June",
+            "July",
+            "August",
+            "September",
+            "October",
+            "November",
+            "December",
+        ];
         const CN_WEEKDAYS: [&str; 7] = [
             "星期日",
             "星期一",
@@ -73,6 +95,15 @@ impl StandbyCard {
             "星期四",
             "星期五",
             "星期六",
+        ];
+        const EN_WEEKDAYS: [&str; 7] = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
         ];
         const DAILY_QUOTES: [(&str, &str); 12] = [
             (
@@ -100,13 +131,57 @@ impl StandbyCard {
             ("山中何事？松花酿酒，春水煎茶。", "张可久 · 人月圆"),
             ("把喧嚣留在屏幕之外，把一整页白纸留给思考。", "素笺 · 序言"),
         ];
+        const EN_QUOTES: [(&str, &str); 8] = [
+            (
+                "A room without books is like a body without a soul.",
+                "Marcus Tullius Cicero",
+            ),
+            (
+                "Reading is a quiet conversation with the finest minds across time.",
+                "Folio · Daily Note",
+            ),
+            (
+                "Keep a quiet page free from noise, and leave the rest of the world outside.",
+                "Folio · Preface",
+            ),
+            (
+                "There is no frigate like a book to take us lands away.",
+                "Emily Dickinson",
+            ),
+            (
+                "Good reading is not about rushing pages, but pausing where a sentence glows.",
+                "Folio · Marginalia",
+            ),
+            (
+                "Words are, of course, the most powerful drug used by mankind.",
+                "Rudyard Kipling",
+            ),
+            (
+                "Reading brings us unknown friends and calm company for late nights.",
+                "Honore de Balzac",
+            ),
+            (
+                "Read in order to live — unhurried, attentive, and wide awake.",
+                "Gustave Flaubert",
+            ),
+        ];
 
         let date = crate::storage::current_local_date();
         let day_num =
             crate::storage::days_from_civil(date.year, date.month, date.day).max(0) as usize;
-        let (quote, source) = DAILY_QUOTES[day_num % DAILY_QUOTES.len()];
-        let month_name = CN_MONTHS[(date.month.clamp(1, 12) - 1) as usize];
-        let weekday_name = CN_WEEKDAYS[(date.weekday % 7) as usize];
+        let (quote, source) = match lang {
+            crate::storage::UiLang::Zh => DAILY_QUOTES[day_num % DAILY_QUOTES.len()],
+            crate::storage::UiLang::En => EN_QUOTES[day_num % EN_QUOTES.len()],
+        };
+        let month_idx = (date.month.clamp(1, 12) - 1) as usize;
+        let month_name = match lang {
+            crate::storage::UiLang::Zh => CN_MONTHS[month_idx],
+            crate::storage::UiLang::En => EN_MONTHS[month_idx],
+        };
+        let weekday_name = match lang {
+            crate::storage::UiLang::Zh => CN_WEEKDAYS[(date.weekday % 7) as usize],
+            crate::storage::UiLang::En => EN_WEEKDAYS[(date.weekday % 7) as usize],
+        };
         Self {
             date_day: format!("{:02}", date.day),
             date_month: format!("{month_name} · {}", date.year),
@@ -208,9 +283,19 @@ pub fn render_image_screensaver(path: &Path) -> io::Result<GrayCanvas> {
 /// Render the active book's cover as a full-screen dithered e-ink screensaver with a crisp
 /// reading-progress caption band at the bottom. Falls back to the editorial dashboard when
 /// the book has no cover image.
+#[allow(dead_code)]
 pub fn render_book_cover_screensaver(
     book: &crate::book::Book,
     progress_pct: u8,
+    font: &mut FontFace,
+) -> GrayCanvas {
+    render_book_cover_screensaver_lang(book, progress_pct, crate::storage::UiLang::Zh, font)
+}
+
+pub fn render_book_cover_screensaver_lang(
+    book: &crate::book::Book,
+    progress_pct: u8,
+    lang: crate::storage::UiLang,
     font: &mut FontFace,
 ) -> GrayCanvas {
     if let Some((source, is_jpeg)) = &book.cover
@@ -253,12 +338,22 @@ pub fn render_book_cover_screensaver(
         return canvas;
     }
 
-    let card = StandbyCard::default_for_reading(Some(&book.title), Some(progress_pct));
-    render_standby_dashboard(&card, font)
+    let card = StandbyCard::default_for_reading_lang(Some(&book.title), Some(progress_pct), lang);
+    render_standby_dashboard_lang(&card, lang, font)
 }
 
 /// Render a minimalist editorial daily calendar + book quote standby screen.
+#[allow(dead_code)]
 pub fn render_standby_dashboard(card: &StandbyCard, font: &mut FontFace) -> GrayCanvas {
+    render_standby_dashboard_lang(card, crate::storage::UiLang::Zh, font)
+}
+
+pub fn render_standby_dashboard_lang(
+    card: &StandbyCard,
+    lang: crate::storage::UiLang,
+    font: &mut FontFace,
+) -> GrayCanvas {
+    use crate::storage::tr;
     let mut canvas = GrayCanvas::new(0xFF);
     let margin = 64usize;
     let inner_w = SCREEN_WIDTH - margin * 2;
@@ -277,7 +372,7 @@ pub fn render_standby_dashboard(card: &StandbyCard, font: &mut FontFace) -> Gray
 
     draw_text_left(
         &mut canvas,
-        "FOLIO · 素笺",
+        tr(lang, "FOLIO · 素笺", "FOLIO"),
         content_left,
         margin as f32 + 70.0,
         26.0,
@@ -317,7 +412,7 @@ pub fn render_standby_dashboard(card: &StandbyCard, font: &mut FontFace) -> Gray
     );
     draw_text_right(
         &mut canvas,
-        "今日书摘",
+        tr(lang, "今日书摘", "DAILY QUOTE"),
         content_right,
         margin as f32 + 358.0,
         26.0,
@@ -380,7 +475,7 @@ pub fn render_standby_dashboard(card: &StandbyCard, font: &mut FontFace) -> Gray
         let pct = card.reading_progress_pct.unwrap_or(0).min(100);
         draw_text_left(
             &mut canvas,
-            "正在阅读",
+            tr(lang, "正在阅读", "NOW READING"),
             content_left,
             footer_rule_y as f32 + 52.0,
             22.0,
@@ -431,7 +526,7 @@ pub fn render_standby_dashboard(card: &StandbyCard, font: &mut FontFace) -> Gray
     } else {
         draw_text_left(
             &mut canvas,
-            "轻按 PagePress 唤醒阅读",
+            tr(lang, "轻按 PagePress 唤醒阅读", "Press PagePress to resume"),
             content_left,
             footer_rule_y as f32 + 96.0,
             26.0,

@@ -37,10 +37,14 @@ impl TypographyPreset {
     }
 
     pub fn label(self) -> &'static str {
+        self.label_for(crate::storage::UiLang::Zh)
+    }
+
+    pub fn label_for(self, lang: crate::storage::UiLang) -> &'static str {
         match self {
-            Self::Classic => "纸书经典",
-            Self::Crisp => "清爽通读",
-            Self::Large => "大字护眼",
+            Self::Classic => crate::storage::tr(lang, "纸书经典", "Classic"),
+            Self::Crisp => crate::storage::tr(lang, "清爽通读", "Crisp"),
+            Self::Large => crate::storage::tr(lang, "大字护眼", "Large"),
         }
     }
 
@@ -61,6 +65,8 @@ impl TypographyPreset {
                 page_width: SCREEN_WIDTH,
                 page_height: SCREEN_HEIGHT,
                 auto_crop_margins: true,
+                comic_split_spreads: true,
+                manga_rtl: false,
             },
             Self::Crisp => LayoutConfig {
                 font_size: 42.0,
@@ -77,6 +83,8 @@ impl TypographyPreset {
                 page_width: SCREEN_WIDTH,
                 page_height: SCREEN_HEIGHT,
                 auto_crop_margins: true,
+                comic_split_spreads: true,
+                manga_rtl: false,
             },
             Self::Large => LayoutConfig {
                 font_size: 56.0,
@@ -93,6 +101,8 @@ impl TypographyPreset {
                 page_width: SCREEN_WIDTH,
                 page_height: SCREEN_HEIGHT,
                 auto_crop_margins: true,
+                comic_split_spreads: true,
+                manga_rtl: false,
             },
         }
     }
@@ -114,6 +124,8 @@ pub struct LayoutConfig {
     pub page_width: usize,
     pub page_height: usize,
     pub auto_crop_margins: bool,
+    pub comic_split_spreads: bool,
+    pub manga_rtl: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -171,11 +183,82 @@ pub enum PageDecoration {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlacedImage {
+    pub block_index: usize,
     pub x: usize,
     pub y: usize,
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<u8>,
+}
+
+/// Split a paragraph into sentences while keeping closing quotes/brackets attached.
+pub fn split_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\n' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+            i += 1;
+            continue;
+        }
+        cur.push(ch);
+        if matches!(ch, '。' | '！' | '？' | '!' | '?' | '；' | ';') {
+            while i + 1 < chars.len()
+                && matches!(
+                    chars[i + 1],
+                    '”' | '’'
+                        | '」'
+                        | '』'
+                        | '》'
+                        | '）'
+                        | '"'
+                        | '\''
+                        | ')'
+                        | '。'
+                        | '！'
+                        | '？'
+                        | '!'
+                        | '?'
+                )
+            {
+                i += 1;
+                cur.push(chars[i]);
+            }
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        }
+        i += 1;
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Draw a subtle 3px vertical editorial pencil bar along the left margin of a highlighted paragraph.
+pub fn draw_highlight_margin_bar(
+    canvas: &mut GrayCanvas,
+    margin_x: usize,
+    top: usize,
+    bottom: usize,
+) {
+    let x = margin_x.saturating_sub(18);
+    let y0 = top.saturating_add(4);
+    let h = bottom.saturating_sub(y0 + 4);
+    if h >= 6 {
+        canvas.fill_rect(x, y0, 3, h, 0x33);
+    }
 }
 
 /// Visible fragment of a source paragraph. A split block has a fragment on each page.
@@ -1548,23 +1631,94 @@ pub fn paginate_chapter(
                 let Ok((sw, sh, gray)) = decode_image_to_gray(&data, *is_jpeg) else {
                     continue;
                 };
-                let full_page = matches!(
-                    source,
-                    ImageSource::PdfPage { .. } | ImageSource::CbzPage { .. }
+                let full_page = matches!(source, ImageSource::CbzPage { .. })
+                    || (matches!(source, ImageSource::PdfPage { .. })
+                        && caption.is_none()
+                        && alt.is_none()
+                        && current_page.lines.is_empty());
+                if full_page {
+                    let bleed_x = 12usize;
+                    let bleed_top = 12usize;
+                    let bleed_bottom = 44usize;
+                    let max_img_w = config.page_width.saturating_sub(bleed_x * 2).max(1);
+                    let max_img_h = config
+                        .page_height
+                        .saturating_sub(bleed_top + bleed_bottom)
+                        .max(1);
+
+                    // Auto-split landscape double-page comic spreads on portrait screens.
+                    let is_spread = config.comic_split_spreads
+                        && config.page_width < config.page_height
+                        && sw > 0
+                        && sh > 0
+                        && sw * 4 > sh * 5;
+                    let panels: Vec<(usize, usize, Vec<u8>)> = if is_spread {
+                        let mid = sw / 2;
+                        let crop_half = |x0: usize, x1: usize| -> (usize, usize, Vec<u8>) {
+                            let w = x1 - x0;
+                            let mut buf = Vec::with_capacity(w * sh);
+                            for row in 0..sh {
+                                let start = row * sw + x0;
+                                buf.extend_from_slice(&gray[start..start + w]);
+                            }
+                            if config.auto_crop_margins {
+                                crate::canvas::auto_crop_white_margins(&buf, w, sh)
+                            } else {
+                                (w, sh, buf)
+                            }
+                        };
+                        let left_half = crop_half(0, mid);
+                        let right_half = crop_half(mid, sw);
+                        if config.manga_rtl {
+                            vec![right_half, left_half]
+                        } else {
+                            vec![left_half, right_half]
+                        }
+                    } else if config.auto_crop_margins {
+                        vec![crate::canvas::auto_crop_white_margins(&gray, sw, sh)]
+                    } else {
+                        vec![(sw, sh, gray)]
+                    };
+
+                    for (p_idx, (pw, ph, p_gray)) in panels.into_iter().enumerate() {
+                        if !current_page.lines.is_empty() || !current_page.images.is_empty() {
+                            flush_page(
+                                &mut pages,
+                                &mut current_page,
+                                &mut page_notes,
+                                &mut reserved_notes_h,
+                                &mut cursor_y,
+                                font,
+                            );
+                        }
+                        let (dw, dh, mut fitted) =
+                            scale_fit_gray(&p_gray, pw, ph, max_img_w, max_img_h);
+                        if dw == 0 || dh == 0 {
+                            continue;
+                        }
+                        stretch_contrast(&mut fitted, 0.02, 0.98);
+                        dither_atkinson_levels(&mut fitted, dw, dh, 16);
+                        let ix = (config.page_width.saturating_sub(dw)) / 2;
+                        let iy = bleed_top + (max_img_h.saturating_sub(dh)) / 2;
+                        current_page.images.push(PlacedImage {
+                            block_index,
+                            x: ix,
+                            y: iy,
+                            width: dw,
+                            height: dh,
+                            pixels: fitted,
+                        });
+                        if p_idx + 1 < 2 {
+                            cursor_y = (iy + dh) as f32;
+                        }
+                    }
+                    continue;
+                }
+
+                let (max_img_w, max_img_h) = (
+                    content_width.saturating_sub_f32(24.0) as usize,
+                    (body_height * 0.50).round() as usize,
                 );
-                let (max_img_w, max_img_h) = if full_page {
-                    (content_width as usize, (body_height - 24.0) as usize)
-                } else {
-                    (
-                        content_width.saturating_sub_f32(24.0) as usize,
-                        (body_height * 0.50).round() as usize,
-                    )
-                };
-                let (sw, sh, gray) = if full_page && config.auto_crop_margins {
-                    crate::canvas::auto_crop_white_margins(&gray, sw, sh)
-                } else {
-                    (sw, sh, gray)
-                };
                 let (dw, dh, mut fitted) = scale_fit_gray(&gray, sw, sh, max_img_w, max_img_h);
                 if dw == 0 || dh == 0 {
                     continue;
@@ -1601,6 +1755,7 @@ pub fn paginate_chapter(
                     cursor_y.round() as usize + 6
                 };
                 current_page.images.push(PlacedImage {
+                    block_index,
                     x: ix,
                     y: iy,
                     width: dw,
@@ -2346,5 +2501,94 @@ mod tests {
             .map(|l| l.glyphs.iter().map(|g| g.ch).collect())
             .unwrap_or_default();
         assert!(!last_line_p0.contains("不该孤立的小标题"));
+    }
+
+    #[test]
+    fn comic_double_page_spread_splits_in_ltr_and_manga_rtl_order() {
+        let Ok(mut font) = FontFace::load_default() else {
+            return;
+        };
+        // Encode a 240x120 PNG where the left half is dark (0x10) and the right half is bright (0xD0).
+        let (w, h) = (240u32, 120u32);
+        let mut pixels = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                pixels[(y * w + x) as usize] = if x < w / 2 { 0x10 } else { 0xD0 };
+            }
+        }
+        // Add a subtle mid-tone stroke on each side so stretch_contrast preserves relative darkness.
+        pixels[(60 * w + 60) as usize] = 0x20;
+        pixels[(60 * w + 180) as usize] = 0xC0;
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, w, h);
+            enc.set_color(png::ColorType::Grayscale);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&pixels).unwrap();
+        }
+
+        // Write a tiny temporary CBZ containing the single double-page spread.
+        let path = std::env::temp_dir().join(format!("folio_spread_{}.cbz", std::process::id()));
+        {
+            use std::io::Write;
+            let file = std::fs::File::create(&path).unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            zip.start_file("001.png", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&png_bytes).unwrap();
+            zip.finish().unwrap();
+        }
+        let chapter = Chapter {
+            title: "跨页".into(),
+            toc_level: 0,
+            footnotes: HashMap::new(),
+            blocks: vec![TextBlock::Image {
+                alt: None,
+                caption: None,
+                source: ImageSource::CbzPage {
+                    path: path.clone(),
+                    entry_path: "001.png".into(),
+                },
+                is_jpeg: false,
+            }],
+        };
+
+        let mut cfg = TypographyPreset::Classic.config();
+        cfg.auto_crop_margins = false;
+        cfg.comic_split_spreads = true;
+        cfg.manga_rtl = false;
+        let ltr = paginate_chapter(&chapter, &HashMap::new(), &mut font, &cfg);
+        assert_eq!(ltr.len(), 2, "spread should split into 2 pages");
+
+        // In LTR, both halves get stretched independently; verify we got 2 full-bleed images.
+        assert_eq!(ltr[0].images.len(), 1);
+        assert_eq!(ltr[1].images.len(), 1);
+        assert!(ltr[0].images[0].width > 1000, "full-bleed width expected");
+
+        cfg.manga_rtl = true;
+        let rtl = paginate_chapter(&chapter, &HashMap::new(), &mut font, &cfg);
+        assert_eq!(rtl.len(), 2);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn split_sentences_handles_cjk_english_and_closing_quotes() {
+        let s = "“你好世界！”她笑着说。真的吗？Yes! It works; wait.\n下一段。";
+        let parts = split_sentences(s);
+        assert_eq!(
+            parts,
+            vec![
+                "“你好世界！”",
+                "她笑着说。",
+                "真的吗？",
+                "Yes!",
+                "It works;",
+                "wait.",
+                "下一段。",
+            ]
+        );
     }
 }

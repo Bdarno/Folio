@@ -251,11 +251,13 @@ pub fn parse_fb2_bytes(fallback_title: String, bytes: &[u8]) -> io::Result<Book>
 
     let mut chapters: Vec<Chapter> = Vec::new();
     let mut cur_chapter_title: Option<String> = None;
+    let mut cur_chapter_level: u8 = 0;
     let mut cur_blocks: Vec<TextBlock> = Vec::new();
     let mut pending_images: Vec<PendingImage> = Vec::new();
 
     let flush_chapter = |chapters: &mut Vec<Chapter>,
                          cur_chapter_title: &mut Option<String>,
+                         cur_chapter_level: &mut u8,
                          cur_blocks: &mut Vec<TextBlock>| {
         if !cur_blocks.is_empty() {
             let ch_title = cur_chapter_title
@@ -263,7 +265,7 @@ pub fn parse_fb2_bytes(fallback_title: String, bytes: &[u8]) -> io::Result<Book>
                 .unwrap_or_else(|| format!("第 {} 节", chapters.len() + 1));
             chapters.push(Chapter {
                 title: ch_title,
-                toc_level: 0,
+                toc_level: *cur_chapter_level,
                 blocks: std::mem::take(cur_blocks),
                 footnotes: HashMap::new(),
             });
@@ -338,10 +340,16 @@ pub fn parse_fb2_bytes(fallback_title: String, bytes: &[u8]) -> io::Result<Book>
 
                 match tag {
                     b"section" => {
-                        section_depth += 1;
-                        if section_depth == 1 && !cur_blocks.is_empty() {
-                            flush_chapter(&mut chapters, &mut cur_chapter_title, &mut cur_blocks);
+                        if !cur_blocks.is_empty() {
+                            flush_chapter(
+                                &mut chapters,
+                                &mut cur_chapter_title,
+                                &mut cur_chapter_level,
+                                &mut cur_blocks,
+                            );
                         }
+                        section_depth += 1;
+                        cur_chapter_level = section_depth.saturating_sub(1).min(2) as u8;
                     }
                     b"title" => {
                         in_title = true;
@@ -532,14 +540,25 @@ pub fn parse_fb2_bytes(fallback_title: String, bytes: &[u8]) -> io::Result<Book>
 
                 match tag {
                     b"body" => {
-                        flush_chapter(&mut chapters, &mut cur_chapter_title, &mut cur_blocks);
+                        flush_chapter(
+                            &mut chapters,
+                            &mut cur_chapter_title,
+                            &mut cur_chapter_level,
+                            &mut cur_blocks,
+                        );
                         in_body = false;
                     }
                     b"section" => {
                         if !cur_blocks.is_empty() {
-                            flush_chapter(&mut chapters, &mut cur_chapter_title, &mut cur_blocks);
+                            flush_chapter(
+                                &mut chapters,
+                                &mut cur_chapter_title,
+                                &mut cur_chapter_level,
+                                &mut cur_blocks,
+                            );
                         }
                         section_depth = section_depth.saturating_sub(1);
+                        cur_chapter_level = section_depth.saturating_sub(1).min(2) as u8;
                     }
                     b"title" => {
                         in_title = false;
@@ -675,7 +694,12 @@ pub fn parse_fb2_bytes(fallback_title: String, bytes: &[u8]) -> io::Result<Book>
                 }
             }
             Ok(Event::Eof) => {
-                flush_chapter(&mut chapters, &mut cur_chapter_title, &mut cur_blocks);
+                flush_chapter(
+                    &mut chapters,
+                    &mut cur_chapter_title,
+                    &mut cur_chapter_level,
+                    &mut cur_blocks,
+                );
                 break;
             }
             Ok(_) => {}
@@ -929,5 +953,36 @@ mod tests {
         let book = parse_fb2_zip_bytes("fallback".to_string(), &zip_bytes).expect("fb2.zip parses");
         assert_eq!(book.title, "压缩书");
         assert_eq!(book.chapters[0].title, "第一章 雾起");
+    }
+
+    #[test]
+    fn fb2_nested_sections_preserve_multi_level_toc() {
+        let fb2 = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <FictionBook><description><title-info><book-title>Nested</book-title></title-info></description>
+        <body>
+          <section><title><p>Volume 1</p></title>
+            <section><title><p>Chapter 1</p></title><p>Alpha text.</p></section>
+            <section><title><p>Chapter 2</p></title><p>Beta text.</p></section>
+          </section>
+          <section><title><p>Volume 2</p></title>
+            <section><title><p>Chapter 3</p></title><p>Gamma text.</p></section>
+          </section>
+        </body></FictionBook>"#;
+        let book = parse_fb2_bytes("fallback".into(), fb2).expect("nested fb2 parses");
+        let summary: Vec<(&str, u8)> = book
+            .chapters
+            .iter()
+            .map(|c| (c.title.as_str(), c.toc_level))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Volume 1", 0),
+                ("Chapter 1", 1),
+                ("Chapter 2", 1),
+                ("Volume 2", 0),
+                ("Chapter 3", 1),
+            ]
+        );
     }
 }

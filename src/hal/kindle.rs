@@ -14,6 +14,19 @@ pub const DRV2667_HAPTICS_DIR: &str = "/sys/devices/system/drv26xx_haptics/drv26
 /// 187.5 Hz, 200/255 amplitude, 3 cycles (~16 ms), repeat=1 (never 0!), trailing '|' required.
 #[allow(dead_code)]
 pub const DRV2667_CLICK_PROGRAM_FADE: &str = "1|1|1|18|c8|3|0|";
+/// 187.5 Hz, 120/255 amplitude, 2 cycles (~10 ms), repeat=1 (never 0!), trailing '|' required.
+#[allow(dead_code)]
+pub const DRV2667_SOFT_PROGRAM_FADE: &str = "1|1|1|18|78|2|0|";
+
+/// Return the validated DRV2667 `program_fade` waveform string for a haptic strength level.
+#[allow(dead_code)]
+pub fn program_fade_for_strength(strength: crate::storage::HapticStrength) -> Option<&'static str> {
+    match strength {
+        crate::storage::HapticStrength::Off => None,
+        crate::storage::HapticStrength::Soft => Some(DRV2667_SOFT_PROGRAM_FADE),
+        crate::storage::HapticStrength::Crisp => Some(DRV2667_CLICK_PROGRAM_FADE),
+    }
+}
 
 /// Validate a TI DRV2667 `program_fade` sysfs string before writing it to the kernel driver.
 ///
@@ -1314,6 +1327,7 @@ impl Display for KindleDisplay {
 #[allow(dead_code)]
 pub struct KindleHaptic {
     enabled: bool,
+    strength: crate::storage::HapticStrength,
     initialized: bool,
     sysfs_dir: PathBuf,
 }
@@ -1322,6 +1336,7 @@ impl Default for KindleHaptic {
     fn default() -> Self {
         Self {
             enabled: true,
+            strength: crate::storage::HapticStrength::Crisp,
             initialized: false,
             sysfs_dir: PathBuf::from(DRV2667_HAPTICS_DIR),
         }
@@ -1332,6 +1347,22 @@ impl Default for KindleHaptic {
 impl KindleHaptic {
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
+        if !enabled {
+            self.strength = crate::storage::HapticStrength::Off;
+        } else if self.strength == crate::storage::HapticStrength::Off {
+            self.strength = crate::storage::HapticStrength::Crisp;
+            self.initialized = false;
+        }
+    }
+
+    pub fn set_strength(&mut self, strength: crate::storage::HapticStrength) {
+        if self.strength != strength {
+            self.strength = strength;
+            self.enabled = strength.is_enabled();
+            if self.enabled {
+                self.initialized = false;
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1343,17 +1374,16 @@ impl KindleHaptic {
         if !self.sysfs_dir.is_dir() {
             return;
         }
-        let force = std::env::var("FOLIO_FORCE_HAPTIC_INIT").ok().as_deref() == Some("1");
-        let ram_unprogrammed = std::fs::read_to_string(self.sysfs_dir.join("ram_index"))
-            .ok()
-            .is_some_and(|s| s.trim() == "0");
-        if (ram_unprogrammed || force) && validate_drv2667_program_fade(DRV2667_CLICK_PROGRAM_FADE)
-        {
-            let _ = std::fs::write(
-                self.sysfs_dir.join("program_fade"),
-                DRV2667_CLICK_PROGRAM_FADE,
-            );
-            let _ = std::fs::write(self.sysfs_dir.join("gain_setting"), "1");
+        let Some(program_fade) = program_fade_for_strength(self.strength) else {
+            return;
+        };
+        if validate_drv2667_program_fade(program_fade) {
+            let _ = std::fs::write(self.sysfs_dir.join("program_fade"), program_fade);
+            let gain = match self.strength {
+                crate::storage::HapticStrength::Soft => "0",
+                _ => "1",
+            };
+            let _ = std::fs::write(self.sysfs_dir.join("gain_setting"), gain);
         }
     }
 }
@@ -1538,6 +1568,56 @@ impl HardwareControls for KindleControls {
         res
     }
 
+    fn set_pagepress_sensitivity(
+        &mut self,
+        sens: crate::storage::PagePressSensitivity,
+    ) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let val = sens.sysfs_value();
+            for candidate in [
+                "/sys/devices/system/fsr_keypad/fsr_keypad0/sensitivity",
+                "/sys/devices/platform/fsr_keypad/sensitivity",
+                "/sys/bus/platform/devices/fsr_keypad/sensitivity",
+            ] {
+                let path = Path::new(candidate);
+                if path.exists() {
+                    let _ = std::fs::write(path, val);
+                }
+            }
+            let lipc_val = match sens {
+                crate::storage::PagePressSensitivity::Light => 1,
+                crate::storage::PagePressSensitivity::Medium => 2,
+                crate::storage::PagePressSensitivity::Firm => 3,
+            };
+            let _ = lipc_set_int_prop("com.lab126.powerd", "fsrSensitivity", lipc_val);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = sens;
+        Ok(())
+    }
+
+    fn set_pagepress_locked(&mut self, locked: bool) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let val = if locked { "0" } else { "1" };
+            for candidate in [
+                "/sys/devices/system/fsr_keypad/fsr_keypad0/event_enable",
+                "/sys/devices/platform/fsr_keypad/event_enable",
+                "/sys/bus/platform/devices/fsr_keypad/event_enable",
+            ] {
+                let path = Path::new(candidate);
+                if path.exists() {
+                    let _ = std::fs::write(path, val);
+                    break;
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = locked;
+        Ok(())
+    }
+
     fn request_system_suspend(&mut self) -> io::Result<()> {
         if lipc_set_int_prop("com.lab126.powerd", "powerButton", 1).is_ok() {
             return Ok(());
@@ -1569,6 +1649,15 @@ impl HardwareControls for KindleControls {
 
     fn reset_idle_timer(&mut self) {
         let _ = lipc_set_int_prop("com.lab126.powerd", "touchScreenSaverTimeout", 1);
+    }
+
+    fn reboot_device(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("sync").status();
+            let _ = std::process::Command::new("reboot").status();
+        }
+        Ok(())
     }
 }
 
@@ -1842,6 +1931,19 @@ mod tests {
     #[test]
     fn drv2667_validator_rejects_infinite_repeat_and_missing_trailing_pipe() {
         assert!(validate_drv2667_program_fade(DRV2667_CLICK_PROGRAM_FADE));
+        assert!(validate_drv2667_program_fade(DRV2667_SOFT_PROGRAM_FADE));
+        assert_eq!(
+            program_fade_for_strength(crate::storage::HapticStrength::Off),
+            None
+        );
+        assert_eq!(
+            program_fade_for_strength(crate::storage::HapticStrength::Soft),
+            Some(DRV2667_SOFT_PROGRAM_FADE)
+        );
+        assert_eq!(
+            program_fade_for_strength(crate::storage::HapticStrength::Crisp),
+            Some(DRV2667_CLICK_PROGRAM_FADE)
+        );
         assert!(!validate_drv2667_program_fade("1|0|1|18|c8|3|0|"));
         assert!(!validate_drv2667_program_fade("1|1|1|18|c8|3|0"));
         assert!(!validate_drv2667_program_fade("1|1|1|18|"));

@@ -9,10 +9,11 @@ use std::path::{Path, PathBuf};
 
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
+use serde::{Deserialize, Serialize};
 use zip::ZipArchive;
 
 /// Lazy-loadable image source so illustrated EPUBs stay well within Kindle Voyage's 512 MB RAM.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ImageSource {
     Embedded(Vec<u8>),
     MobiRecord {
@@ -72,7 +73,7 @@ impl ImageSource {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Book {
     pub title: String,
     pub author: Option<String>,
@@ -83,7 +84,462 @@ pub struct Book {
     pub cover: Option<(ImageSource, bool)>,
 }
 
+impl Book {
+    pub fn has_toc_hierarchy(&self) -> bool {
+        (0..self.chapters.len()).any(|i| self.toc_child_count(i) > 0)
+    }
+
+    pub fn toc_parent_of(&self, ch_idx: usize) -> Option<usize> {
+        let cur_level = self.chapters.get(ch_idx)?.toc_level;
+        if cur_level == 0 {
+            return None;
+        }
+        (0..ch_idx)
+            .rev()
+            .find(|&i| self.chapters[i].toc_level < cur_level)
+    }
+
+    pub fn toc_root_of(&self, ch_idx: usize) -> Option<usize> {
+        let cur_level = self.chapters.get(ch_idx)?.toc_level;
+        if cur_level == 0 {
+            return None;
+        }
+        (0..ch_idx).rev().find(|&i| self.chapters[i].toc_level == 0)
+    }
+
+    pub fn toc_child_count(&self, ch_idx: usize) -> usize {
+        let Some(cur_level) = self.chapters.get(ch_idx).map(|c| c.toc_level) else {
+            return 0;
+        };
+        self.chapters[ch_idx + 1..]
+            .iter()
+            .take_while(|c| c.toc_level > cur_level)
+            .count()
+    }
+
+    pub fn toc_section_indices(&self) -> Vec<usize> {
+        (0..self.chapters.len())
+            .filter(|&i| self.toc_child_count(i) > 0)
+            .collect()
+    }
+
+    pub fn toc_section_contains(&self, section_idx: usize, ch_idx: usize) -> bool {
+        let count = self.toc_child_count(section_idx);
+        ch_idx >= section_idx && ch_idx <= section_idx + count
+    }
+
+    pub fn toc_has_auxiliary_rows(&self) -> bool {
+        (0..self.chapters.len()).any(|i| {
+            self.toc_child_count(i) == 0 && is_auxiliary_matter_title(&self.chapters[i].title)
+        })
+    }
+
+    pub fn display_chapter_title(&self, ch_idx: usize) -> String {
+        let Some(ch) = self.chapters.get(ch_idx) else {
+            return String::new();
+        };
+        let ch_title = ch.title.trim();
+        let mut parts: Vec<&str> = Vec::new();
+        if let Some(root_idx) = self.toc_root_of(ch_idx) {
+            let root_title = self.chapters[root_idx].title.trim();
+            if !root_title.is_empty() && !ch_title.starts_with(root_title) {
+                parts.push(root_title);
+            }
+            if let Some(parent_idx) = self.toc_parent_of(ch_idx)
+                && parent_idx != root_idx
+            {
+                let parent_title = self.chapters[parent_idx].title.trim();
+                if !parent_title.is_empty()
+                    && !parts.contains(&parent_title)
+                    && !ch_title.starts_with(parent_title)
+                {
+                    parts.push(parent_title);
+                }
+            }
+        }
+        if parts.is_empty() {
+            ch.title.clone()
+        } else {
+            parts.push(ch_title);
+            parts.join(" · ")
+        }
+    }
+
+    /// Extract smart search keyword chips from chapter titles and recurring body terms.
+    pub fn extract_search_keywords(&self, max_terms: usize) -> Vec<String> {
+        if max_terms == 0 {
+            return Vec::new();
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut push_term = |raw: &str, out: &mut Vec<String>| {
+            let t = raw.trim().trim_matches(|c: char| {
+                matches!(
+                    c,
+                    '·' | '：' | ':' | '、' | '，' | '。' | '《' | '》' | '"' | '\'' | '“' | '”'
+                )
+            });
+            let chars = t.chars().count();
+            if !(2..=8).contains(&chars) {
+                return;
+            }
+            if is_auxiliary_matter_title(t) || is_bare_or_generic_title(t) {
+                return;
+            }
+            let key = t.to_ascii_lowercase();
+            if seen.insert(key) && out.len() < max_terms {
+                out.push(t.to_string());
+            }
+        };
+
+        // Prefer meaningful book/section/chapter titles first.
+        for ch in &self.chapters {
+            if out.len() > max_terms / 2 {
+                break;
+            }
+            if ch.toc_level == 0 {
+                push_term(&ch.title, &mut out);
+            }
+        }
+
+        // Mine recurring CJK 2-3 char phrases/names AND Latin technical terms.
+        let mut cjk_2: HashMap<String, usize> = HashMap::new();
+        let mut cjk_3: HashMap<String, usize> = HashMap::new();
+        let mut freq: HashMap<String, usize> = HashMap::new();
+        let step = (self.chapters.len() / 24).max(1);
+        let is_cjk_stop = |c: char| -> bool {
+            matches!(
+                c,
+                '的' | '了'
+                    | '在'
+                    | '是'
+                    | '我'
+                    | '你'
+                    | '他'
+                    | '她'
+                    | '它'
+                    | '们'
+                    | '这'
+                    | '那'
+                    | '有'
+                    | '和'
+                    | '与'
+                    | '着'
+                    | '过'
+                    | '也'
+                    | '就'
+                    | '都'
+                    | '而'
+                    | '及'
+                    | '对'
+                    | '从'
+                    | '向'
+                    | '被'
+                    | '把'
+                    | '给'
+                    | '让'
+                    | '于'
+                    | '为'
+                    | '但'
+                    | '又'
+                    | '很'
+                    | '说'
+                    | '去'
+                    | '来'
+                    | '上'
+                    | '下'
+                    | '中'
+                    | '里'
+                    | '后'
+                    | '前'
+                    | '不'
+                    | '没'
+                    | '会'
+                    | '要'
+                    | '能'
+                    | '只'
+                    | '还'
+                    | '再'
+                    | '已'
+                    | '因'
+                    | '以'
+                    | '之'
+                    | '其'
+                    | '个'
+                    | '一'
+                    | '两'
+                    | '三'
+                    | '多'
+                    | '少'
+                    | '大'
+                    | '小'
+                    | '好'
+                    | '可'
+                    | '如'
+            )
+        };
+        let is_cjk_ideograph = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c) && !is_cjk_stop(c);
+
+        for ch in self.chapters.iter().step_by(step) {
+            for blk in ch.blocks.iter().take(8) {
+                let Some(text) = blk.plain_text() else {
+                    continue;
+                };
+                let chars: Vec<char> = text.chars().take(240).collect();
+                for win in chars.windows(2) {
+                    if is_cjk_ideograph(win[0]) && is_cjk_ideograph(win[1]) {
+                        let s: String = win.iter().collect();
+                        *cjk_2.entry(s).or_default() += 1;
+                    }
+                }
+                for win in chars.windows(3) {
+                    if is_cjk_ideograph(win[0])
+                        && is_cjk_ideograph(win[1])
+                        && is_cjk_ideograph(win[2])
+                    {
+                        let s: String = win.iter().collect();
+                        *cjk_3.entry(s).or_default() += 1;
+                    }
+                }
+                for token in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+                    if token.len() >= 4
+                        && token.len() <= 14
+                        && token
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic())
+                    {
+                        let lower = token.to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "that"
+                                | "this"
+                                | "with"
+                                | "from"
+                                | "have"
+                                | "will"
+                                | "were"
+                                | "been"
+                                | "they"
+                                | "them"
+                                | "their"
+                                | "there"
+                                | "which"
+                                | "when"
+                                | "what"
+                                | "about"
+                                | "would"
+                                | "could"
+                                | "should"
+                                | "into"
+                                | "also"
+                                | "than"
+                                | "then"
+                                | "more"
+                        ) {
+                            continue;
+                        }
+                        *freq.entry(token.to_string()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        if self.extract_figures_and_tables(2).len() >= 2 {
+            out.insert(0, "图表".to_string());
+        }
+        let mut ranked_cjk3: Vec<(String, usize)> =
+            cjk_3.into_iter().filter(|(_, n)| *n >= 3).collect();
+        ranked_cjk3.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_cjk3: Vec<String> = ranked_cjk3.iter().take(4).map(|(t, _)| t.clone()).collect();
+        for (term, _) in ranked_cjk3 {
+            if out.len() >= max_terms {
+                break;
+            }
+            push_term(&term, &mut out);
+        }
+        let mut ranked_cjk2: Vec<(String, usize)> = cjk_2
+            .into_iter()
+            .filter(|(t, n)| *n >= 3 && !top_cjk3.iter().any(|p| p.contains(t.as_str())))
+            .collect();
+        ranked_cjk2.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (term, _) in ranked_cjk2 {
+            if out.len() >= max_terms {
+                break;
+            }
+            push_term(&term, &mut out);
+        }
+        let mut ranked: Vec<(String, usize)> = freq.into_iter().filter(|(_, n)| *n >= 2).collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        for (term, _) in ranked {
+            if out.len() >= max_terms {
+                break;
+            }
+            push_term(&term, &mut out);
+        }
+
+        // Fill remaining slots with short distinctive chapter titles.
+        for ch in &self.chapters {
+            if out.len() >= max_terms {
+                break;
+            }
+            let cleaned = ch
+                .title
+                .split([' ', '　', '·', ':'])
+                .next_back()
+                .unwrap_or(&ch.title);
+            push_term(cleaned, &mut out);
+        }
+        out
+    }
+
+    /// Secondary preview subtitle for TOC rows so bare/numeric chapters (e.g. `一`, `二`, `1`,
+    /// `第 5 节`) and generic volume wrappers (e.g. `第一辑`, `上卷`) stay recognizable at a glance.
+    pub fn toc_row_subtitle(&self, ch_idx: usize) -> Option<String> {
+        let ch = self.chapters.get(ch_idx)?;
+        let child_count = self.toc_child_count(ch_idx);
+        if child_count > 0 {
+            if !is_generic_section_title(&ch.title) && !is_bare_or_generic_title(&ch.title) {
+                return None;
+            }
+            let mut names: Vec<&str> = Vec::new();
+            for child in &self.chapters[ch_idx + 1..ch_idx + 1 + child_count] {
+                let t = child.title.trim();
+                if is_any_frontmatter_title(t) || is_bare_or_generic_title(t) {
+                    continue;
+                }
+                names.push(t);
+                if names.len() >= 3 {
+                    break;
+                }
+            }
+            if names.is_empty() {
+                return None;
+            }
+            return Some(format!("含：{}", names.join(" · ")));
+        }
+
+        if !is_bare_or_generic_title(&ch.title) {
+            return None;
+        }
+        let ch_title_norm = normalize_whitespace_full(&ch.title);
+
+        // Prefer a descriptive heading inside the chapter body before falling back to prose.
+        for blk in ch.blocks.iter().take(4) {
+            if let TextBlock::Heading { spans, .. } = blk {
+                let t = normalize_whitespace_full(&plain_text_of_spans(spans));
+                if !t.is_empty()
+                    && t != ch_title_norm
+                    && !is_bare_or_generic_title(&t)
+                    && !is_any_frontmatter_title(&t)
+                {
+                    return Some(t);
+                }
+            }
+        }
+
+        for blk in &ch.blocks {
+            let txt = match blk {
+                TextBlock::Paragraph(spans)
+                | TextBlock::AlignedParagraph { spans, .. }
+                | TextBlock::BlockQuote(spans) => {
+                    normalize_whitespace_full(&plain_text_of_spans(spans))
+                }
+                _ => continue,
+            };
+            if txt.is_empty()
+                || txt == ch_title_norm
+                || txt.chars().count() < 4
+                || is_any_frontmatter_title(&txt)
+            {
+                continue;
+            }
+            let snippet: String = txt.chars().take(44).collect();
+            return Some(snippet);
+        }
+
+        // Pure divider chapter (e.g. `第四章`, `第六章`, `上部` with only a heading inside):
+        // peek at the immediately following sibling chapters in the same section.
+        let mut names: Vec<&str> = Vec::new();
+        for sib in self.chapters.iter().skip(ch_idx + 1).take(4) {
+            if sib.toc_level == 0 && ch.toc_level > 0 {
+                break;
+            }
+            let t = sib.title.trim();
+            if is_any_frontmatter_title(t) || is_bare_or_generic_title(t) {
+                continue;
+            }
+            names.push(t);
+            if names.len() >= 3 {
+                break;
+            }
+        }
+        if !names.is_empty() {
+            return Some(format!("含：{}", names.join(" · ")));
+        }
+
+        // If followed purely by bare numeric chapters (e.g. `第六章` -> `1`, `2`, `3`),
+        // report the count and preview the first non-empty prose opening.
+        let mut bare_count = 0usize;
+        let mut first_snippet: Option<String> = None;
+        for sib in self.chapters.iter().skip(ch_idx + 1) {
+            if sib.toc_level == 0 && ch.toc_level > 0 {
+                break;
+            }
+            let t = sib.title.trim();
+            if is_any_frontmatter_title(t) {
+                continue;
+            }
+            if is_bare_or_generic_title(t) {
+                // Stop counting if we hit another named section divider like `第七章`
+                // after already counting bare children.
+                if bare_count > 0 && is_generic_section_title(t) {
+                    break;
+                }
+                if first_snippet.is_none() {
+                    let sib_norm = normalize_whitespace_full(t);
+                    for blk in &sib.blocks {
+                        let txt = match blk {
+                            TextBlock::Paragraph(spans)
+                            | TextBlock::AlignedParagraph { spans, .. }
+                            | TextBlock::BlockQuote(spans) => {
+                                normalize_whitespace_full(&plain_text_of_spans(spans))
+                            }
+                            _ => continue,
+                        };
+                        if !txt.is_empty()
+                            && txt != sib_norm
+                            && txt.chars().count() >= 4
+                            && !is_any_frontmatter_title(&txt)
+                        {
+                            first_snippet = Some(txt.chars().take(36).collect());
+                            break;
+                        }
+                    }
+                }
+                bare_count += 1;
+            } else {
+                break;
+            }
+        }
+        if bare_count >= 1 {
+            return match first_snippet {
+                Some(snip) => Some(format!("含 {bare_count} 节 · {snip}")),
+                None => Some(format!("含 {bare_count} 节")),
+            };
+        }
+        None
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct TocItem {
+    path: String,
+    fragment: Option<String>,
+    title: String,
+    level: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Chapter {
     pub title: String,
     pub toc_level: u8,
@@ -92,7 +548,7 @@ pub struct Chapter {
     pub footnotes: HashMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextAlign {
     #[default]
     Left,
@@ -100,7 +556,7 @@ pub enum TextAlign {
     Right,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineStyle {
     pub bold: bool,
     pub italic: bool,
@@ -111,7 +567,7 @@ pub struct InlineStyle {
     pub sub: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InlineSpan {
     pub text: String,
     pub style: InlineStyle,
@@ -147,7 +603,7 @@ impl InlineSpan {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TextBlock {
     Heading {
         level: u8,
@@ -233,6 +689,8 @@ pub enum BookFormat {
     Fb2,
     Fb2Zip,
     Mobi,
+    Markdown,
+    Html,
     Txt,
 }
 
@@ -353,6 +811,9 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> BookFormat {
     if prefix.contains("<fictionbook") {
         return BookFormat::Fb2;
     }
+    if prefix.contains("<!doctype html") || prefix.contains("<html") {
+        return BookFormat::Html;
+    }
 
     if let Some(p) = path {
         let lower = p
@@ -377,6 +838,12 @@ pub fn detect_format(bytes: &[u8], path: Option<&Path>) -> BookFormat {
         }
         if lower.ends_with(".mobi") || lower.ends_with(".azw3") || lower.ends_with(".azw") {
             return BookFormat::Mobi;
+        }
+        if lower.ends_with(".md") || lower.ends_with(".markdown") {
+            return BookFormat::Markdown;
+        }
+        if lower.ends_with(".html") || lower.ends_with(".htm") {
+            return BookFormat::Html;
         }
     }
 
@@ -532,6 +999,139 @@ impl Book {
         hits
     }
 
+    /// Extract academic figure & table entries (`Fig.`, `Figure`, `Table`, `图`, `表`, image captions).
+    pub fn extract_figures_and_tables(&self, max_items: usize) -> Vec<SearchHit> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        'outer: for (ch_idx, chapter) in self.chapters.iter().enumerate() {
+            for (blk_idx, block) in chapter.blocks.iter().enumerate() {
+                let snippet = match block {
+                    TextBlock::Image {
+                        caption: Some(c), ..
+                    } if !c.trim().is_empty() => c.trim().chars().take(52).collect::<String>(),
+                    TextBlock::Image { alt: Some(a), .. } if !a.trim().is_empty() => {
+                        a.trim().chars().take(52).collect::<String>()
+                    }
+                    TextBlock::Table { headers, .. } if !headers.is_empty() => {
+                        format!("表格：{}", headers.join(" | "))
+                            .chars()
+                            .take(52)
+                            .collect()
+                    }
+                    _ => {
+                        let Some(text) = block.plain_text() else {
+                            continue;
+                        };
+                        let t = text.trim();
+                        let lower = t.to_ascii_lowercase();
+                        let is_cap = lower.starts_with("fig.")
+                            || lower.starts_with("fig ")
+                            || lower.starts_with("figure ")
+                            || lower.starts_with("table ")
+                            || t.starts_with("图 ")
+                            || t.starts_with("图1")
+                            || t.starts_with("图2")
+                            || t.starts_with("图3")
+                            || t.starts_with("图4")
+                            || t.starts_with("图5")
+                            || t.starts_with("表 ")
+                            || t.starts_with("表1")
+                            || t.starts_with("表2")
+                            || t.starts_with("表3")
+                            || t.starts_with("表4")
+                            || t.starts_with("表5");
+                        if !is_cap {
+                            continue;
+                        }
+                        t.chars().take(52).collect()
+                    }
+                };
+                out.push(SearchHit {
+                    chapter_index: ch_idx,
+                    chapter_title: self.display_chapter_title(ch_idx),
+                    block_index: blk_idx,
+                    snippet,
+                });
+                if out.len() >= max_items {
+                    break 'outer;
+                }
+            }
+        }
+        out
+    }
+
+    /// Open a book using a gzipped JSON index cache for large files (`>= 512 KiB`)
+    /// so repeat opens of big anthologies (e.g. 11 MB MOBI) return nearly instantaneously.
+    pub fn from_file_cached(path: &Path, cache_dir: &Path) -> io::Result<Self> {
+        const CACHE_SCHEMA: u64 = 1;
+        const MIN_CACHE_BYTES: u64 = 512 * 1024;
+        const MAX_CACHE_FILES: usize = 8;
+
+        let Ok(meta) = fs::metadata(path) else {
+            return Self::from_file(path);
+        };
+        let len = meta.len();
+        if len < MIN_CACHE_BYTES {
+            return Self::from_file(path);
+        }
+        let mtime_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = fnv1a_cache_key(CACHE_SCHEMA, &path.to_string_lossy(), len, mtime_secs);
+        let cache_path = cache_dir.join(format!("{key:016x}.json.gz"));
+
+        if let Ok(file) = fs::File::open(&cache_path) {
+            let dec = flate2::read::GzDecoder::new(file);
+            if let Ok(book) = serde_json::from_reader::<_, Self>(dec)
+                && !book.chapters.is_empty()
+            {
+                return Ok(book);
+            }
+        }
+
+        let book = Self::from_file(path)?;
+        if book.estimated_embedded_bytes() <= MIN_CACHE_BYTES
+            && fs::create_dir_all(cache_dir).is_ok()
+        {
+            let tmp_path = cache_path.with_extension("gz.tmp");
+            if let Ok(file) = fs::File::create(&tmp_path) {
+                let mut enc = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+                let ok = serde_json::to_writer(&mut enc, &book).is_ok() && enc.finish().is_ok();
+                if ok {
+                    let _ = fs::rename(&tmp_path, &cache_path);
+                    prune_book_cache(cache_dir, MAX_CACHE_FILES);
+                } else {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+            }
+        }
+        Ok(book)
+    }
+
+    fn estimated_embedded_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        if let Some((ImageSource::Embedded(b), _)) = &self.cover {
+            total = total.saturating_add(b.len() as u64);
+        }
+        for ch in &self.chapters {
+            for blk in &ch.blocks {
+                if let TextBlock::Image {
+                    source: ImageSource::Embedded(b),
+                    ..
+                } = blk
+                {
+                    total = total.saturating_add(b.len() as u64);
+                }
+            }
+        }
+        total
+    }
+
     pub fn from_file(path: &Path) -> io::Result<Self> {
         let fallback_title = path
             .file_stem()
@@ -558,7 +1158,213 @@ impl Book {
             BookFormat::Fb2 => crate::fb2::parse_fb2_bytes(fallback_title, &bytes),
             BookFormat::Fb2Zip => crate::fb2::parse_fb2_zip_bytes(fallback_title, &bytes),
             BookFormat::Mobi => crate::mobi::parse_mobi_bytes(fallback_title, &bytes),
+            BookFormat::Markdown => Ok(Self::from_markdown_bytes(fallback_title, &bytes)),
+            BookFormat::Html => Ok(Self::from_html_bytes(fallback_title, &bytes)),
             BookFormat::Txt => Ok(Self::from_txt_bytes(fallback_title, &bytes)),
+        }
+    }
+
+    pub fn from_html_bytes(fallback_title: String, bytes: &[u8]) -> Self {
+        let html = String::from_utf8_lossy(bytes).into_owned();
+        let (parsed_title, raw_chapters, trustworthy) = crate::mobi::parse_standalone_html(&html);
+        let chapters = reconstruct_chapters(raw_chapters, trustworthy);
+        let chapters = if chapters.is_empty() {
+            vec![Chapter {
+                title: fallback_title.clone(),
+                toc_level: 0,
+                blocks: vec![TextBlock::Paragraph(vec![InlineSpan::plain("（空文档）")])],
+                footnotes: HashMap::new(),
+            }]
+        } else {
+            chapters
+        };
+        Self {
+            title: parsed_title.unwrap_or(fallback_title),
+            author: None,
+            chapters,
+            footnotes: HashMap::new(),
+            cover: None,
+        }
+    }
+
+    pub fn from_markdown_bytes(fallback_title: String, bytes: &[u8]) -> Self {
+        let text = String::from_utf8_lossy(bytes);
+        let mut chapters: Vec<Chapter> = Vec::new();
+        let mut cur_title: Option<String> = None;
+        let mut cur_level: u8 = 0;
+        let mut cur_blocks: Vec<TextBlock> = Vec::new();
+        let mut in_code = false;
+        let mut code_buf: Vec<String> = Vec::new();
+        let mut table_headers: Vec<String> = Vec::new();
+        let mut table_rows: Vec<Vec<String>> = Vec::new();
+        let mut doc_title: Option<String> = None;
+
+        let flush_table = |blocks: &mut Vec<TextBlock>,
+                           headers: &mut Vec<String>,
+                           rows: &mut Vec<Vec<String>>| {
+            if !headers.is_empty() || !rows.is_empty() {
+                blocks.push(TextBlock::Table {
+                    headers: std::mem::take(headers),
+                    rows: std::mem::take(rows),
+                });
+            }
+        };
+        let flush_chapter = |chapters: &mut Vec<Chapter>,
+                             cur_title: &mut Option<String>,
+                             cur_level: u8,
+                             cur_blocks: &mut Vec<TextBlock>,
+                             fallback: &str| {
+            if !cur_blocks.is_empty() || cur_title.is_some() {
+                chapters.push(Chapter {
+                    title: cur_title.take().unwrap_or_else(|| fallback.to_string()),
+                    toc_level: cur_level,
+                    blocks: std::mem::take(cur_blocks),
+                    footnotes: HashMap::new(),
+                });
+            }
+        };
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                flush_table(&mut cur_blocks, &mut table_headers, &mut table_rows);
+                if in_code {
+                    cur_blocks.push(TextBlock::CodeBlock(code_buf.join("\n")));
+                    code_buf.clear();
+                    in_code = false;
+                } else {
+                    in_code = true;
+                }
+                continue;
+            }
+            if in_code {
+                code_buf.push(line.to_string());
+                continue;
+            }
+            if trimmed.is_empty() {
+                flush_table(&mut cur_blocks, &mut table_headers, &mut table_rows);
+                continue;
+            }
+            // Markdown pipe table.
+            if trimmed.starts_with('|') && trimmed.ends_with('|') && trimmed.len() >= 3 {
+                let cells: Vec<String> = trimmed[1..trimmed.len() - 1]
+                    .split('|')
+                    .map(|c| c.trim().to_string())
+                    .collect();
+                let is_sep = cells.iter().all(|c| {
+                    !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+                });
+                if is_sep {
+                    continue;
+                }
+                if table_headers.is_empty() && table_rows.is_empty() {
+                    table_headers = cells;
+                } else {
+                    table_rows.push(cells);
+                }
+                continue;
+            }
+            flush_table(&mut cur_blocks, &mut table_headers, &mut table_rows);
+
+            // ATX Headings: #, ##, ###
+            if let Some(rest) = trimmed.strip_prefix("### ") {
+                let h = rest.trim().to_string();
+                flush_chapter(
+                    &mut chapters,
+                    &mut cur_title,
+                    cur_level,
+                    &mut cur_blocks,
+                    &fallback_title,
+                );
+                cur_title = Some(h.clone());
+                cur_level = 2;
+                cur_blocks.push(TextBlock::Heading {
+                    level: 3,
+                    spans: parse_md_inline(&h),
+                });
+            } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                let h = rest.trim().to_string();
+                flush_chapter(
+                    &mut chapters,
+                    &mut cur_title,
+                    cur_level,
+                    &mut cur_blocks,
+                    &fallback_title,
+                );
+                cur_title = Some(h.clone());
+                cur_level = 1;
+                cur_blocks.push(TextBlock::Heading {
+                    level: 2,
+                    spans: parse_md_inline(&h),
+                });
+            } else if let Some(rest) = trimmed.strip_prefix("# ") {
+                let h = rest.trim().to_string();
+                if doc_title.is_none() {
+                    doc_title = Some(h.clone());
+                }
+                flush_chapter(
+                    &mut chapters,
+                    &mut cur_title,
+                    cur_level,
+                    &mut cur_blocks,
+                    &fallback_title,
+                );
+                cur_title = Some(h.clone());
+                cur_level = 0;
+                cur_blocks.push(TextBlock::Heading {
+                    level: 1,
+                    spans: parse_md_inline(&h),
+                });
+            } else if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+                cur_blocks.push(TextBlock::ThematicBreak);
+            } else if let Some(q) = trimmed.strip_prefix("> ") {
+                cur_blocks.push(TextBlock::BlockQuote(parse_md_inline(q)));
+            } else if let Some(item) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+            {
+                cur_blocks.push(TextBlock::ListItem {
+                    marker: "•".to_string(),
+                    spans: parse_md_inline(item),
+                });
+            } else if let Some((num, item)) = trimmed.split_once(". ")
+                && !num.is_empty()
+                && num.chars().all(|c| c.is_ascii_digit())
+            {
+                cur_blocks.push(TextBlock::ListItem {
+                    marker: format!("{num}."),
+                    spans: parse_md_inline(item),
+                });
+            } else {
+                cur_blocks.push(TextBlock::Paragraph(parse_md_inline(trimmed)));
+            }
+        }
+        flush_table(&mut cur_blocks, &mut table_headers, &mut table_rows);
+        if in_code && !code_buf.is_empty() {
+            cur_blocks.push(TextBlock::CodeBlock(code_buf.join("\n")));
+        }
+        flush_chapter(
+            &mut chapters,
+            &mut cur_title,
+            cur_level,
+            &mut cur_blocks,
+            &fallback_title,
+        );
+        if chapters.is_empty() {
+            chapters.push(Chapter {
+                title: fallback_title.clone(),
+                toc_level: 0,
+                blocks: vec![TextBlock::Paragraph(vec![InlineSpan::plain("（空文档）")])],
+                footnotes: HashMap::new(),
+            });
+        }
+        Self {
+            title: doc_title.unwrap_or(fallback_title),
+            author: None,
+            chapters,
+            footnotes: HashMap::new(),
+            cover: None,
         }
     }
 
@@ -585,6 +1391,14 @@ impl Book {
             ));
         }
 
+        let folders: std::collections::HashSet<&str> = entries
+            .iter()
+            .filter_map(|e| e.rsplit_once('/').map(|(d, _)| d))
+            .filter(|d| !d.is_empty())
+            .collect();
+        let has_volume_folders = folders.len() >= 2;
+        let mut last_folder: Option<String> = None;
+
         let mut chapters = Vec::with_capacity(entries.len());
         let mut cover = None;
         for (idx, entry_path) in entries.into_iter().enumerate() {
@@ -609,9 +1423,27 @@ impl Book {
             if idx == 0 {
                 cover = Some((source.clone(), is_jpeg));
             }
+            let (title, toc_level) = if has_volume_folders {
+                let folder = entry_path
+                    .rsplit_once('/')
+                    .map(|(d, _)| d.rsplit('/').next().unwrap_or(d))
+                    .unwrap_or("")
+                    .to_string();
+                if !folder.is_empty() && last_folder.as_deref() != Some(folder.as_str()) {
+                    last_folder = Some(folder.clone());
+                    (folder, 0)
+                } else {
+                    (
+                        format!("第 {} 页", idx + 1),
+                        if folder.is_empty() { 0 } else { 1 },
+                    )
+                }
+            } else {
+                (format!("第 {} 页", idx + 1), 0)
+            };
             chapters.push(Chapter {
-                title: format!("第 {} 页", idx + 1),
-                toc_level: 0,
+                title,
+                toc_level,
                 blocks: vec![TextBlock::Image {
                     alt: None,
                     caption: None,
@@ -652,26 +1484,32 @@ impl Book {
         let opf_xml = read_zip_text(&mut archive, &opf_path)?;
         let opf = parse_opf(&opf_xml)?;
 
-        // Parse official TOC from EPUB 3 `nav.xhtml` or EPUB 2 `toc.ncx`.
-        let mut toc_map: HashMap<String, String> = HashMap::new();
+        // Parse official TOC from EPUB 3 `nav.xhtml` or EPUB 2 `toc.ncx` preserving order,
+        // `#fragment` anchors, and nesting levels.
+        let mut toc_items: Vec<TocItem> = Vec::new();
         if let Some(nav_id) = &opf.nav_id
             && let Some(href) = opf.manifest.get(nav_id)
         {
             let nav_path = resolve_relative_path(opf_dir, href);
             let nav_dir = dir_of(&nav_path);
             if let Ok(nav_xml) = read_zip_text(&mut archive, &nav_path) {
-                toc_map = parse_nav_toc(&nav_xml, nav_dir);
+                toc_items = parse_nav_toc(&nav_xml, nav_dir);
             }
         }
-        if toc_map.is_empty()
+        if toc_items.is_empty()
             && let Some(ncx_id) = &opf.ncx_id
             && let Some(href) = opf.manifest.get(ncx_id)
         {
             let ncx_path = resolve_relative_path(opf_dir, href);
             let ncx_dir = dir_of(&ncx_path);
             if let Ok(ncx_xml) = read_zip_text(&mut archive, &ncx_path) {
-                toc_map = parse_ncx_toc(&ncx_xml, ncx_dir);
+                toc_items = parse_ncx_toc(&ncx_xml, ncx_dir);
             }
+        }
+        let toc_has_nesting = toc_items.iter().any(|e| e.level > 0);
+        let mut toc_by_path: HashMap<String, Vec<&TocItem>> = HashMap::new();
+        for item in &toc_items {
+            toc_by_path.entry(item.path.clone()).or_default().push(item);
         }
 
         // Extract cover image (EPUB 3 `cover-image` property, then EPUB 2 `<meta name="cover">`).
@@ -694,8 +1532,15 @@ impl Book {
             }
         }
 
+        let book_title_norm = opf
+            .title
+            .as_deref()
+            .map(normalize_whitespace_full)
+            .unwrap_or_default();
         let mut chapters = Vec::new();
         let mut book_footnotes: HashMap<String, String> = HashMap::new();
+        let mut entered_root_section = false;
+        let mut toc_matched_count = 0usize;
 
         for (idx, idref) in opf.spine.iter().enumerate() {
             let Some(href) = opf.manifest.get(idref) else {
@@ -716,18 +1561,113 @@ impl Book {
             if parsed.blocks.is_empty() {
                 continue;
             }
-            let chapter_title = toc_map
-                .get(&entry_path)
-                .cloned()
-                .or(parsed.first_heading)
-                .unwrap_or_else(|| format!("第 {} 节", idx + 1));
             let mut ch_notes = parsed.footnotes;
             for (k, v) in parsed.id_texts {
                 ch_notes.entry(k).or_insert(v);
             }
+
+            if let Some(items) = toc_by_path.get(&entry_path)
+                && items.len() >= 2
+            {
+                let mut resolved: Vec<(&TocItem, usize)> = Vec::new();
+                for (ii, item) in items.iter().enumerate() {
+                    let pos = match item.fragment.as_deref() {
+                        Some(frag) => parsed.anchor_positions.get(frag).copied(),
+                        None if ii == 0 => Some(0),
+                        None => None,
+                    };
+                    if let Some(p) = pos {
+                        resolved.push((item, p.min(parsed.blocks.len())));
+                    }
+                }
+                if resolved.len() >= 2 {
+                    resolved.sort_by_key(|&(_, p)| p);
+                    let mut emitted_any = false;
+                    for (ri, &(item, start_pos)) in resolved.iter().enumerate() {
+                        let end_pos = resolved
+                            .get(ri + 1)
+                            .map(|&(_, next_p)| next_p)
+                            .unwrap_or(parsed.blocks.len());
+                        if item.level == 0 {
+                            entered_root_section = true;
+                        }
+                        if ri == 0 && start_pos > 0 {
+                            let prelude_blocks = parsed.blocks[..start_pos].to_vec();
+                            if !prelude_blocks.is_empty() {
+                                let fallback_title = parsed
+                                    .doc_title
+                                    .clone()
+                                    .filter(|t| t != &book_title_norm)
+                                    .or_else(|| parsed.first_heading.clone())
+                                    .unwrap_or_else(|| format!("第 {} 节", idx + 1));
+                                chapters.push(Chapter {
+                                    title: fallback_title,
+                                    toc_level: if toc_has_nesting && entered_root_section {
+                                        1
+                                    } else {
+                                        0
+                                    },
+                                    blocks: prelude_blocks,
+                                    footnotes: ch_notes.clone(),
+                                });
+                            }
+                        }
+                        let mut slice = if end_pos > start_pos {
+                            parsed.blocks[start_pos..end_pos].to_vec()
+                        } else {
+                            Vec::new()
+                        };
+                        if slice.is_empty() {
+                            // Keep a section header entry even when its anchor shares a block
+                            // with its first child chapter (e.g. <div id="s1"><h1 id="c1">).
+                            if ri + 1 < resolved.len() && resolved[ri + 1].0.level > item.level {
+                                slice.push(TextBlock::Heading {
+                                    level: 1,
+                                    spans: vec![InlineSpan::plain(&item.title)],
+                                });
+                            } else {
+                                continue;
+                            }
+                        }
+                        chapters.push(Chapter {
+                            title: item.title.clone(),
+                            toc_level: item.level,
+                            blocks: slice,
+                            footnotes: ch_notes.clone(),
+                        });
+                        toc_matched_count += 1;
+                        emitted_any = true;
+                    }
+                    if emitted_any {
+                        continue;
+                    }
+                }
+            }
+
+            let (chapter_title, toc_level) = if let Some(items) = toc_by_path.get(&entry_path)
+                && let Some(first) = items.first()
+            {
+                if first.level == 0 {
+                    entered_root_section = true;
+                }
+                toc_matched_count += 1;
+                (first.title.clone(), first.level)
+            } else {
+                let fallback_level = if toc_has_nesting && entered_root_section {
+                    1
+                } else {
+                    0
+                };
+                let title = parsed
+                    .first_heading
+                    .or_else(|| parsed.doc_title.filter(|t| t != &book_title_norm))
+                    .or_else(|| fallback_opening_title(&parsed.blocks))
+                    .unwrap_or_else(|| format!("第 {} 节", idx + 1));
+                (title, fallback_level)
+            };
             chapters.push(Chapter {
                 title: chapter_title,
-                toc_level: 0,
+                toc_level,
                 blocks: parsed.blocks,
                 footnotes: ch_notes,
             });
@@ -744,7 +1684,8 @@ impl Book {
             cover = Some((source.clone(), *is_jpeg));
         }
 
-        let toc_is_trustworthy = !toc_map.is_empty() && toc_map.len() * 2 >= chapters.len();
+        let toc_is_trustworthy =
+            !toc_items.is_empty() && (toc_matched_count * 2 >= chapters.len() || toc_has_nesting);
         let chapters = reconstruct_chapters(chapters, toc_is_trustworthy);
 
         if chapters.is_empty() {
@@ -761,6 +1702,77 @@ impl Book {
             footnotes: book_footnotes,
             cover,
         })
+    }
+
+    /// Built-in sample book in the requested UI language.
+    #[allow(dead_code)]
+    pub fn demo_lang(lang: crate::storage::UiLang) -> Self {
+        match lang {
+            crate::storage::UiLang::Zh => Self::demo(),
+            crate::storage::UiLang::En => Self {
+                title: "Folio · Sample Book".to_string(),
+                author: Some("Folio Typesetting Demo".to_string()),
+                cover: None,
+                footnotes: HashMap::new(),
+                chapters: vec![
+                    Chapter {
+                        title: "Chapter 1 · Paper and Light".to_string(),
+                        toc_level: 0,
+                        footnotes: HashMap::new(),
+                        blocks: vec![
+                            TextBlock::Heading {
+                                level: 1,
+                                spans: vec![InlineSpan::plain("Chapter 1 · Paper and Light")],
+                            },
+                            TextBlock::Paragraph(vec![InlineSpan::plain(
+                                "The desk is quiet tonight, the lamp turned low. A good book is never about chasing page counts, but pausing where a sentence feels warm and clear on matte paper.",
+                            )]),
+                            TextBlock::BlockQuote(vec![InlineSpan::plain(
+                                "Kindle Voyage pairs a 300 ppi flush glass panel with tactile PagePress zones and crisp DRV2667 piezo haptics.",
+                            )]),
+                            TextBlock::Paragraph(vec![InlineSpan::plain(
+                                "Tap the center of the screen to open the quick menu. Switch between Classic, Crisp, and Large presets, adjust the frontlight slider, or toggle Eco Mode in one tap.",
+                            )]),
+                        ],
+                    },
+                    Chapter {
+                        title: "Chapter 2 · Everyday Shortcuts".to_string(),
+                        toc_level: 0,
+                        footnotes: HashMap::new(),
+                        blocks: vec![
+                            TextBlock::Heading {
+                                level: 1,
+                                spans: vec![InlineSpan::plain("Chapter 2 · Everyday Shortcuts")],
+                            },
+                            TextBlock::ListItem {
+                                marker: "•".to_string(),
+                                spans: vec![InlineSpan::plain(
+                                    "Tap the top-right corner to fold a dog-ear bookmark.",
+                                )],
+                            },
+                            TextBlock::ListItem {
+                                marker: "•".to_string(),
+                                spans: vec![InlineSpan::plain(
+                                    "Tap any inline figure or chart to inspect it full-screen (with 90° rotation).",
+                                )],
+                            },
+                            TextBlock::ListItem {
+                                marker: "•".to_string(),
+                                spans: vec![InlineSpan::plain(
+                                    "Highlighted paragraphs carry a subtle pencil bar in the left margin.",
+                                )],
+                            },
+                            TextBlock::ListItem {
+                                marker: "•".to_string(),
+                                spans: vec![InlineSpan::plain(
+                                    "Use System → Wi-Fi Networks to join a new router directly on device.",
+                                )],
+                            },
+                        ],
+                    },
+                ],
+            },
+        }
     }
 
     /// Built-in 3-chapter Chinese literary & typography showcase.
@@ -1108,26 +2120,37 @@ fn make_image_source(
     Some(ImageSource::Embedded(data))
 }
 
-fn parse_ncx_toc(xml: &str, base_dir: &str) -> HashMap<String, String> {
+fn parse_ncx_toc(xml: &str, base_dir: &str) -> Vec<TocItem> {
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
-    let mut map = HashMap::new();
+    let mut items: Vec<TocItem> = Vec::new();
+    let mut nav_depth: usize = 0;
     let mut in_text = false;
-    let mut current_label: Option<String> = None;
+    let mut label_stack: Vec<Option<String>> = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let qn = e.name();
                 match local_name(qn.as_ref()) {
+                    b"navPoint" => {
+                        nav_depth += 1;
+                        label_stack.push(None);
+                    }
                     b"text" => in_text = true,
-                    b"content" => {
+                    b"content" if nav_depth > 0 => {
                         if let Some(src) = attr_value(&e, b"src")
-                            && let Some(label) = current_label.take()
+                            && let Some(label) = label_stack.last_mut().and_then(Option::take)
                         {
-                            let path = resolve_relative_path(base_dir, &src);
-                            map.entry(path).or_insert(label);
+                            let (path, fragment) = resolve_relative_href(base_dir, &src);
+                            let level = nav_depth.saturating_sub(1).min(2) as u8;
+                            items.push(TocItem {
+                                path,
+                                fragment,
+                                title: label,
+                                level,
+                            });
                         }
                     }
                     _ => {}
@@ -1136,24 +2159,38 @@ fn parse_ncx_toc(xml: &str, base_dir: &str) -> HashMap<String, String> {
             Ok(Event::Empty(e)) => {
                 let qn = e.name();
                 if local_name(qn.as_ref()) == b"content"
+                    && nav_depth > 0
                     && let Some(src) = attr_value(&e, b"src")
-                    && let Some(label) = current_label.take()
+                    && let Some(label) = label_stack.last_mut().and_then(Option::take)
                 {
-                    let path = resolve_relative_path(base_dir, &src);
-                    map.entry(path).or_insert(label);
+                    let (path, fragment) = resolve_relative_href(base_dir, &src);
+                    let level = nav_depth.saturating_sub(1).min(2) as u8;
+                    items.push(TocItem {
+                        path,
+                        fragment,
+                        title: label,
+                        level,
+                    });
                 }
             }
-            Ok(Event::Text(t)) if in_text => {
+            Ok(Event::Text(t)) if in_text && nav_depth > 0 => {
                 let raw = std::str::from_utf8(t.as_ref()).unwrap_or("");
                 let label = normalize_whitespace_full(&decode_entities(raw));
-                if !label.is_empty() {
-                    current_label = Some(label);
+                if !label.is_empty()
+                    && let Some(slot) = label_stack.last_mut()
+                {
+                    *slot = Some(label);
                 }
             }
             Ok(Event::End(e)) => {
                 let qn = e.name();
-                if local_name(qn.as_ref()) == b"text" {
-                    in_text = false;
+                match local_name(qn.as_ref()) {
+                    b"text" => in_text = false,
+                    b"navPoint" => {
+                        nav_depth = nav_depth.saturating_sub(1);
+                        label_stack.pop();
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::Eof) => break,
@@ -1162,15 +2199,16 @@ fn parse_ncx_toc(xml: &str, base_dir: &str) -> HashMap<String, String> {
         }
         buf.clear();
     }
-    map
+    items
 }
 
-fn parse_nav_toc(xhtml: &str, base_dir: &str) -> HashMap<String, String> {
+fn parse_nav_toc(xhtml: &str, base_dir: &str) -> Vec<TocItem> {
     let mut reader = Reader::from_str(xhtml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
-    let mut map = HashMap::new();
+    let mut items: Vec<TocItem> = Vec::new();
     let mut in_nav = false;
+    let mut ol_depth: usize = 0;
     let mut current_href: Option<String> = None;
     let mut current_text = String::new();
 
@@ -1183,8 +2221,10 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str) -> HashMap<String, String> {
                         let nav_type = attr_value(&e, b"type").unwrap_or_default();
                         if nav_type.is_empty() || nav_type.contains("toc") {
                             in_nav = true;
+                            ol_depth = 0;
                         }
                     }
+                    b"ol" if in_nav => ol_depth += 1,
                     b"a" if in_nav => {
                         current_href = attr_value(&e, b"href");
                         current_text.clear();
@@ -1203,13 +2243,23 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str) -> HashMap<String, String> {
                         if let Some(href) = current_href.take() {
                             let label = normalize_whitespace_full(&current_text);
                             if !label.is_empty() {
-                                let path = resolve_relative_path(base_dir, &href);
-                                map.entry(path).or_insert(label);
+                                let (path, fragment) = resolve_relative_href(base_dir, &href);
+                                let level = ol_depth.saturating_sub(1).min(2) as u8;
+                                items.push(TocItem {
+                                    path,
+                                    fragment,
+                                    title: label,
+                                    level,
+                                });
                             }
                         }
                         current_text.clear();
                     }
-                    b"nav" => in_nav = false,
+                    b"ol" if in_nav => ol_depth = ol_depth.saturating_sub(1),
+                    b"nav" => {
+                        in_nav = false;
+                        ol_depth = 0;
+                    }
                     _ => {}
                 }
             }
@@ -1219,7 +2269,7 @@ fn parse_nav_toc(xhtml: &str, base_dir: &str) -> HashMap<String, String> {
         }
         buf.clear();
     }
-    map
+    items
 }
 
 fn dir_of(path: &str) -> &str {
@@ -1428,6 +2478,8 @@ fn parse_opf(xml: &str) -> io::Result<OpfData> {
 
 struct ParsedChapter {
     first_heading: Option<String>,
+    doc_title: Option<String>,
+    anchor_positions: HashMap<String, usize>,
     blocks: Vec<TextBlock>,
     footnotes: HashMap<String, String>,
     id_texts: HashMap<String, String>,
@@ -1459,6 +2511,10 @@ fn parse_xhtml_chapter(
 
     let mut blocks: Vec<TextBlock> = Vec::new();
     let mut first_heading: Option<String> = None;
+    let mut doc_title: Option<String> = None;
+    let mut in_head_title = false;
+    let mut head_title_buf = String::new();
+    let mut anchor_positions: HashMap<String, usize> = HashMap::new();
     let mut footnotes: HashMap<String, String> = HashMap::new();
     let mut id_texts: HashMap<String, String> = HashMap::new();
 
@@ -1586,8 +2642,24 @@ fn parse_xhtml_chapter(
                     continue;
                 }
                 if skip_depth > 0 {
+                    if tag == b"title" {
+                        in_head_title = true;
+                        head_title_buf.clear();
+                    }
                     buf.clear();
                     continue;
+                }
+
+                // Record element anchor positions for multi-story / `#fragment` TOC splitting.
+                if let Some(id) = attr_value(&e, b"id").or_else(|| {
+                    if tag == b"a" {
+                        attr_value(&e, b"name")
+                    } else {
+                        None
+                    }
+                }) {
+                    let pos = blocks.len();
+                    anchor_positions.entry(id).or_insert(pos);
                 }
 
                 // Footnote / endnote `<aside epub:type="footnote" id="fn1">`.
@@ -1861,6 +2933,18 @@ fn parse_xhtml_chapter(
                     continue;
                 }
                 let qname = e.name();
+                let tag = local_name(qname.as_ref());
+                if let Some(id) = attr_value(&e, b"id").or_else(|| {
+                    if tag == b"a" {
+                        attr_value(&e, b"name")
+                    } else {
+                        None
+                    }
+                }) {
+                    let pos = blocks.len();
+                    anchor_positions.entry(id).or_insert(pos);
+                }
+                let qname = e.name();
                 match local_name(qname.as_ref()) {
                     b"br" => {
                         if pre_depth > 0 {
@@ -1921,6 +3005,14 @@ fn parse_xhtml_chapter(
                     continue;
                 }
                 if skip_depth > 0 {
+                    if tag == b"title" && in_head_title {
+                        in_head_title = false;
+                        let cand = normalize_whitespace_full(&decode_entities(&head_title_buf));
+                        if !cand.is_empty() && !is_generic_doc_title(&cand) && doc_title.is_none() {
+                            doc_title = Some(cand);
+                        }
+                        head_title_buf.clear();
+                    }
                     buf.clear();
                     continue;
                 }
@@ -2057,6 +3149,11 @@ fn parse_xhtml_chapter(
                     _ => {}
                 }
             }
+            Ok(Event::Text(t)) if in_head_title => {
+                if let Ok(raw) = std::str::from_utf8(t.as_ref()) {
+                    head_title_buf.push_str(raw);
+                }
+            }
             Ok(Event::Text(t)) if skip_depth == 0 => {
                 let raw = std::str::from_utf8(t.as_ref()).unwrap_or("");
                 let decoded = decode_entities(raw);
@@ -2110,6 +3207,8 @@ fn parse_xhtml_chapter(
 
     ParsedChapter {
         first_heading,
+        doc_title,
+        anchor_positions,
         blocks,
         footnotes,
         id_texts,
@@ -2343,9 +3442,12 @@ fn attr_value(e: &BytesStart<'_>, target_key: &[u8]) -> Option<String> {
     None
 }
 
-fn resolve_relative_path(base_dir: &str, href: &str) -> String {
-    let href = href.split('#').next().unwrap_or(href);
-    let decoded = percent_decode(href);
+fn resolve_relative_href(base_dir: &str, href: &str) -> (String, Option<String>) {
+    let (raw_path, raw_frag) = match href.split_once('#') {
+        Some((p, f)) => (p, Some(percent_decode(f)).filter(|s| !s.is_empty())),
+        None => (href, None),
+    };
+    let decoded = percent_decode(raw_path);
     let combined = format!("{base_dir}{decoded}");
     let mut parts: Vec<&str> = Vec::new();
     for seg in combined.split('/') {
@@ -2357,7 +3459,11 @@ fn resolve_relative_path(base_dir: &str, href: &str) -> String {
             other => parts.push(other),
         }
     }
-    parts.join("/")
+    (parts.join("/"), raw_frag)
+}
+
+fn resolve_relative_path(base_dir: &str, href: &str) -> String {
+    resolve_relative_href(base_dir, href).0
 }
 
 fn percent_decode(input: &str) -> String {
@@ -2512,15 +3618,19 @@ pub(crate) fn reconstruct_chapters(
         out
     };
 
-    let should_resplit = !toc_is_trustworthy || has_multi_heading_chapter;
+    let should_resplit =
+        !toc_is_trustworthy && (total_candidates >= 1 || has_multi_heading_chapter);
     let mut rebuilt: Vec<Chapter> = if should_resplit && total_candidates >= 1 {
         let mut out = Vec::new();
         let mut cur_title: Option<String> = None;
+        let mut cur_level: u8 = 0;
         let mut first_block_title: Option<String> = None;
         let mut cur_blocks: Vec<TextBlock> = Vec::new();
         let mut cur_notes: HashMap<String, String> = HashMap::new();
 
         for ch in chapters {
+            let src_level = ch.toc_level;
+            let mut emitted_from_src = 0usize;
             let cleaned = clean_blocks(ch.blocks);
             for (k, v) in ch.footnotes {
                 cur_notes.entry(k).or_insert(v);
@@ -2537,7 +3647,7 @@ pub(crate) fn reconstruct_chapters(
                                 .take()
                                 .or_else(|| first_block_title.take())
                                 .unwrap_or_else(|| fallback_ch_title.clone()),
-                            toc_level: 0,
+                            toc_level: cur_level,
                             blocks: std::mem::take(&mut cur_blocks),
                             footnotes: std::mem::take(&mut cur_notes),
                         });
@@ -2546,6 +3656,14 @@ pub(crate) fn reconstruct_chapters(
                         first_block_title = None;
                     }
                     cur_title = Some(new_title.clone());
+                    cur_level = if emitted_from_src == 0 {
+                        src_level
+                    } else if src_level > 0 {
+                        src_level.max(1)
+                    } else {
+                        0
+                    };
+                    emitted_from_src += 1;
                     cur_blocks.push(TextBlock::Heading {
                         level: 1,
                         spans: vec![InlineSpan::plain(new_title)],
@@ -2556,6 +3674,7 @@ pub(crate) fn reconstruct_chapters(
                         && !matches!(blk, TextBlock::ThematicBreak)
                     {
                         first_block_title = Some(fallback_ch_title.clone());
+                        cur_level = src_level;
                     }
                     cur_blocks.push(blk);
                 }
@@ -2569,7 +3688,7 @@ pub(crate) fn reconstruct_chapters(
                 title: cur_title
                     .or(first_block_title)
                     .unwrap_or_else(|| "正文".to_string()),
-                toc_level: 0,
+                toc_level: cur_level,
                 blocks: cur_blocks,
                 footnotes: cur_notes,
             });
@@ -2621,23 +3740,653 @@ pub(crate) fn reconstruct_chapters(
         }
     }
 
-    // Assign 2-level volume/chapter TOC hierarchy when volumes are present.
-    let has_volume = rebuilt
-        .iter()
-        .any(|c| crate::txt::is_volume_heading(&c.title));
-    if has_volume {
-        let mut saw_vol = false;
-        for ch in &mut rebuilt {
-            if crate::txt::is_volume_heading(&ch.title) {
-                saw_vol = true;
-                ch.toc_level = 0;
+    // Preserve explicit nesting from EPUB NCX/Nav when already present.
+    let has_explicit_nesting = rebuilt.iter().any(|c| c.toc_level > 0);
+    if !has_explicit_nesting {
+        let has_volume = rebuilt
+            .iter()
+            .any(|c| crate::txt::is_volume_heading(&c.title));
+        if has_volume {
+            let mut saw_vol = false;
+            for ch in &mut rebuilt {
+                if crate::txt::is_volume_heading(&ch.title) {
+                    saw_vol = true;
+                    ch.toc_level = 0;
+                } else {
+                    ch.toc_level = if saw_vol { 1 } else { 0 };
+                }
+            }
+        } else {
+            infer_anthology_hierarchy(&mut rebuilt);
+        }
+    }
+
+    // Upgrade 2-level anthology trees into 3-level trees when sub-books contain
+    // explicit volume/part dividers (e.g. `第一卷 造园` -> `1 桃林`, `上部` -> `一`).
+    infer_sub_volume_hierarchy(&mut rebuilt);
+
+    rebuilt
+}
+
+fn is_sub_volume_divider_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() || t.chars().count() > 28 {
+        return false;
+    }
+    if matches!(
+        t,
+        "上部" | "中部" | "下部" | "上卷" | "中卷" | "下卷" | "上篇" | "中篇" | "下篇"
+    ) {
+        return true;
+    }
+    if crate::txt::is_volume_heading(t) {
+        return true;
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("part ") || lower.starts_with("book ") || lower.starts_with("volume ")
+}
+
+fn infer_sub_volume_hierarchy(chapters: &mut [Chapter]) {
+    if chapters.iter().any(|c| c.toc_level >= 2) || !chapters.iter().any(|c| c.toc_level == 1) {
+        return;
+    }
+    let mut i = 0usize;
+    while i < chapters.len() {
+        if chapters[i].toc_level != 0 {
+            i += 1;
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < chapters.len() && chapters[end].toc_level >= 1 {
+            end += 1;
+        }
+        let slice = &mut chapters[start..end];
+        let mut dividers: Vec<usize> = Vec::new();
+        for (idx, ch) in slice.iter().enumerate() {
+            if is_sub_volume_divider_title(&ch.title) {
+                dividers.push(idx);
+            }
+        }
+        let should_promote = if dividers.len() >= 2 {
+            true
+        } else if dividers.len() == 1 {
+            slice.len().saturating_sub(dividers[0] + 1) >= 3
+        } else {
+            false
+        };
+        if should_promote {
+            let mut active = false;
+            for ch in slice.iter_mut() {
+                if is_sub_volume_divider_title(&ch.title) {
+                    active = true;
+                    ch.toc_level = 1;
+                } else if active && !is_auxiliary_matter_title(&ch.title) {
+                    ch.toc_level = 2;
+                } else {
+                    if is_auxiliary_matter_title(&ch.title) {
+                        active = false;
+                    }
+                    ch.toc_level = 1;
+                }
+            }
+        }
+        i = end;
+    }
+}
+
+fn parse_md_inline(input: &str) -> Vec<InlineSpan> {
+    let mut spans: Vec<InlineSpan> = Vec::new();
+    let mut buf = String::new();
+    let mut bold = false;
+    let mut italic = false;
+    let mut strike = false;
+    let mut code = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+
+    let flush = |buf: &mut String,
+                 spans: &mut Vec<InlineSpan>,
+                 bold: bool,
+                 italic: bool,
+                 strike: bool,
+                 code: bool| {
+        if !buf.is_empty() {
+            spans.push(InlineSpan::styled(
+                std::mem::take(buf),
+                InlineStyle {
+                    bold,
+                    italic,
+                    strike,
+                    code,
+                    ..InlineStyle::default()
+                },
+            ));
+        }
+    };
+
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            flush(&mut buf, &mut spans, bold, italic, strike, code);
+            code = !code;
+            i += 1;
+            continue;
+        }
+        if !code && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            flush(&mut buf, &mut spans, bold, italic, strike, code);
+            bold = !bold;
+            i += 2;
+            continue;
+        }
+        if !code && i + 1 < bytes.len() && bytes[i] == b'~' && bytes[i + 1] == b'~' {
+            flush(&mut buf, &mut spans, bold, italic, strike, code);
+            strike = !strike;
+            i += 2;
+            continue;
+        }
+        if !code && bytes[i] == b'*' {
+            flush(&mut buf, &mut spans, bold, italic, strike, code);
+            italic = !italic;
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        buf.push(ch);
+        i += ch.len_utf8();
+    }
+    flush(&mut buf, &mut spans, bold, italic, strike, code);
+    spans
+}
+
+fn is_collection_global_title(title: &str) -> bool {
+    let t = title.trim();
+    t == "总目录" || t == "总序" || t == "合集目录" || t == "全书目录" || t == "书目"
+}
+
+fn is_strong_frontmatter_title(title: &str) -> bool {
+    let t = title.trim();
+    let lower = t.to_ascii_lowercase();
+    matches!(
+        t,
+        "版权信息" | "版权页" | "目录" | "内容简介" | "图书在版编目" | "出版说明" | "作者简介"
+    ) || lower == "copyright"
+        || lower == "contents"
+        || lower == "table of contents"
+}
+
+/// Front-matter, back-matter, and publishing boilerplate titles that should be visually
+/// de-emphasized in TOC trees and excluded from sibling chapter summaries.
+pub(crate) fn is_auxiliary_matter_title(title: &str) -> bool {
+    let t = title.trim();
+    let lower = t.to_ascii_lowercase();
+    is_strong_frontmatter_title(t)
+        || is_collection_global_title(t)
+        || matches!(
+            t,
+            "封面"
+                | "扉页"
+                | "前折页"
+                | "后折页"
+                | "书名页"
+                | "封底"
+                | "勒口"
+                | "出版信息"
+                | "编者按"
+                | "编辑推荐"
+                | "内容提要"
+                | "致谢"
+                | "献辞"
+                | "附录"
+        )
+        || matches!(
+            lower.as_str(),
+            "cover" | "title page" | "colophon" | "back cover" | "frontmatter" | "backmatter"
+        )
+}
+
+fn is_any_frontmatter_title(title: &str) -> bool {
+    let t = title.trim();
+    let lower = t.to_ascii_lowercase();
+    is_auxiliary_matter_title(t)
+        || matches!(
+            t,
+            "序" | "序言" | "前言" | "引子" | "楔子" | "后记" | "尾声" | "译序"
+        )
+        || lower == "preface"
+        || lower == "prologue"
+        || lower == "epilogue"
+}
+
+fn is_generic_doc_title(title: &str) -> bool {
+    let t = title.trim();
+    let lower = t.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "unknown" | "index" | "cover" | "titlepage" | "untitled" | "toc" | "contents"
+    ) || lower.ends_with(".xhtml")
+        || lower.ends_with(".html")
+        || lower.ends_with(".htm")
+}
+
+fn fallback_opening_title(blocks: &[TextBlock]) -> Option<String> {
+    for blk in blocks.iter().take(3) {
+        let (spans, centered) = match blk {
+            TextBlock::AlignedParagraph {
+                align: TextAlign::Center,
+                spans,
+            } => (spans, true),
+            TextBlock::Paragraph(spans) => (spans, false),
+            _ => continue,
+        };
+        let txt = normalize_whitespace_full(&plain_text_of_spans(spans));
+        if txt.is_empty() || txt.chars().count() > 36 || txt.contains('。') {
+            continue;
+        }
+        let all_bold = spans
+            .iter()
+            .filter(|s| !s.text.trim().is_empty())
+            .all(|s| s.style.bold);
+        if centered || all_bold {
+            return Some(txt);
+        }
+    }
+    None
+}
+
+fn is_generic_section_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    crate::txt::is_volume_heading(t) && t.chars().count() <= 8
+}
+
+pub fn is_bare_or_generic_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() {
+        return true;
+    }
+    if t.starts_with("第 ") && t.ends_with(" 节") {
+        return true;
+    }
+    let stripped = t.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')'
+                    | '（'
+                    | '）'
+                    | '['
+                    | ']'
+                    | '【'
+                    | '】'
+                    | '〔'
+                    | '〕'
+                    | '❀'
+                    | '✿'
+                    | '✦'
+                    | '·'
+                    | '.'
+                    | '、'
+                    | ':'
+                    | '：'
+                    | '-'
+                    | '—'
+            )
+    });
+    if stripped.is_empty() {
+        return true;
+    }
+    if stripped.len() <= 5 && stripped.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if parse_simple_cn_numeral(stripped).is_some() {
+        return true;
+    }
+    if parse_roman_numeral(stripped).is_some() {
+        return true;
+    }
+    if let Some(rest) = stripped.strip_prefix('第') {
+        for unit in ['章', '回', '节', '篇', '幕', '辑', '卷'] {
+            if let Some(body) = rest.strip_suffix(unit) {
+                let b = body.trim();
+                if b.bytes().all(|c| c.is_ascii_digit()) || parse_simple_cn_numeral(b).is_some() {
+                    return true;
+                }
+            }
+        }
+        if let Some(body) = rest.strip_suffix("部分") {
+            let b = body.trim();
+            if b.bytes().all(|c| c.is_ascii_digit()) || parse_simple_cn_numeral(b).is_some() {
+                return true;
+            }
+        }
+    }
+    let lower = stripped.to_ascii_lowercase();
+    for prefix in ["chapter ", "section ", "part ", "ch."] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let r = rest.trim();
+            if !r.is_empty()
+                && (r.bytes().all(|c| c.is_ascii_digit()) || parse_roman_numeral(r).is_some())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_roman_numeral(s: &str) -> Option<usize> {
+    match s.trim().to_ascii_uppercase().as_str() {
+        "I" => Some(1),
+        "II" => Some(2),
+        "III" => Some(3),
+        "IV" => Some(4),
+        "V" => Some(5),
+        "VI" => Some(6),
+        "VII" => Some(7),
+        "VIII" => Some(8),
+        "IX" => Some(9),
+        "X" => Some(10),
+        "XI" => Some(11),
+        "XII" => Some(12),
+        "XIII" => Some(13),
+        "XIV" => Some(14),
+        "XV" => Some(15),
+        "XVI" => Some(16),
+        "XVII" => Some(17),
+        "XVIII" => Some(18),
+        "XIX" => Some(19),
+        "XX" => Some(20),
+        _ => None,
+    }
+}
+
+fn parse_chapter_ordinal(title: &str) -> Option<usize> {
+    let raw = title.trim();
+    let t = raw.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '(' | ')' | '（' | '）' | '[' | ']' | '【' | '】' | '〔' | '〕' | '❀' | '✿' | '✦'
+            )
+    });
+    if t.is_empty() {
+        return None;
+    }
+    if t.len() <= 5 && t.bytes().all(|b| b.is_ascii_digit()) {
+        return t.parse::<usize>().ok().filter(|&n| n > 0);
+    }
+    if let Some(n) = parse_simple_cn_numeral(t) {
+        return Some(n);
+    }
+    if let Some(n) = parse_roman_numeral(t) {
+        return Some(n);
+    }
+    // Leading numeral followed by punctuation/space (e.g. "一、弄堂", "1. 序", "2 归途").
+    if let Some(sep_pos) = t.find(['、', '.', '．', ' ', '　', ':', '：']) {
+        let head = t[..sep_pos].trim();
+        if !head.is_empty() && head.len() <= 4 && head.bytes().all(|b| b.is_ascii_digit()) {
+            return head.parse::<usize>().ok().filter(|&n| n > 0);
+        }
+        if let Some(n) = parse_simple_cn_numeral(head) {
+            return Some(n);
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    for prefix in ["chapter ", "section ", "part "] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if !digits.is_empty() {
+                return digits.parse::<usize>().ok().filter(|&n| n > 0);
+            }
+            let token: String = rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic())
+                .collect();
+            if let Some(n) = parse_roman_numeral(&token) {
+                return Some(n);
+            }
+        }
+    }
+    if let Some(rest) = t.strip_prefix('第') {
+        let body: String = rest
+            .chars()
+            .take_while(|c| !matches!(c, '章' | '回' | '节' | '篇' | '幕'))
+            .collect();
+        let next = rest.chars().nth(body.chars().count());
+        if matches!(next, Some('章' | '回' | '节' | '篇' | '幕')) && !body.is_empty() {
+            if let Ok(n) = body.trim().parse::<usize>()
+                && n > 0
+            {
+                return Some(n);
+            }
+            return parse_simple_cn_numeral(body.trim());
+        }
+    }
+    None
+}
+
+fn parse_simple_cn_numeral(s: &str) -> Option<usize> {
+    let digit = |c: char| -> Option<usize> {
+        match c {
+            '一' => Some(1),
+            '二' | '两' => Some(2),
+            '三' => Some(3),
+            '四' => Some(4),
+            '五' => Some(5),
+            '六' => Some(6),
+            '七' => Some(7),
+            '八' => Some(8),
+            '九' => Some(9),
+            _ => None,
+        }
+    };
+    if s.chars().count() == 1 {
+        let c = s.chars().next()?;
+        if c == '十' {
+            return Some(10);
+        }
+        return digit(c);
+    }
+    if let Some(rest) = s.strip_prefix('十')
+        && rest.chars().count() == 1
+    {
+        return Some(10 + digit(rest.chars().next()?)?);
+    }
+    if let Some((a, b)) = s.split_once('十') {
+        let tens = digit(a.chars().next()?)?;
+        let ones = if b.is_empty() {
+            0
+        } else {
+            digit(b.chars().next()?)?
+        };
+        return Some(tens * 10 + ones);
+    }
+    None
+}
+
+fn is_plausible_book_root_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.is_empty() || t.chars().count() > 40 {
+        return false;
+    }
+    if is_any_frontmatter_title(t) || parse_chapter_ordinal(t).is_some() {
+        return false;
+    }
+    true
+}
+
+/// Infer 2-level book -> chapter hierarchy for flat anthologies (e.g. calibre/WeLib omnibus EPUBs).
+fn infer_anthology_hierarchy(chapters: &mut [Chapter]) {
+    if chapters.len() < 6 {
+        return;
+    }
+
+    // Pass A: Repeated front-matter clusters (e.g. 版权信息 / 目录 repeating per sub-book).
+    let mut clusters: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < chapters.len() {
+        if is_strong_frontmatter_title(&chapters[i].title) {
+            let start = i;
+            while i < chapters.len() && is_any_frontmatter_title(&chapters[i].title) {
+                i += 1;
+            }
+            if clusters.last().is_none_or(|&prev| start >= prev + 3) {
+                clusters.push(start);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut roots: Vec<usize> = Vec::new();
+    if clusters.len() >= 2 {
+        for c in clusters {
+            let root = if c > 0 && is_plausible_book_root_title(&chapters[c - 1].title) {
+                c - 1
             } else {
-                ch.toc_level = if saw_vol { 1 } else { 0 };
+                c
+            };
+            if roots.last().is_none_or(|&prev| root >= prev + 2) {
+                roots.push(root);
             }
         }
     }
 
-    rebuilt
+    // Pass B: Heading-level contrast (<h1> story titles vs <h2>/<h3> sub-chapters).
+    if roots.len() < 2 {
+        roots.clear();
+        let levels: Vec<Option<u8>> = chapters
+            .iter()
+            .map(|ch| {
+                ch.blocks.iter().take(3).find_map(|b| match b {
+                    TextBlock::Heading { level, .. } => Some(*level),
+                    _ => None,
+                })
+            })
+            .collect();
+        let mut h1_indices = Vec::new();
+        let mut h1_with_sub = 0usize;
+        for (idx, lv) in levels.iter().enumerate() {
+            if *lv == Some(1) {
+                h1_indices.push(idx);
+            }
+        }
+        if h1_indices.len() >= 2 {
+            for (hi, &start) in h1_indices.iter().enumerate() {
+                let end = h1_indices.get(hi + 1).copied().unwrap_or(chapters.len());
+                if levels[start + 1..end]
+                    .iter()
+                    .any(|l| matches!(l, Some(2 | 3)))
+                {
+                    h1_with_sub += 1;
+                }
+            }
+            if h1_with_sub >= 2 {
+                roots = h1_indices;
+            }
+        }
+    }
+
+    // Pass C: Repeated chapter numbering resets back to 1 (Arabic, Chinese 一/二/三, Roman).
+    if roots.len() < 2 {
+        roots.clear();
+        let mut max_seen = 0usize;
+        let mut first_one: Option<usize> = None;
+        let mut resets: Vec<usize> = Vec::new();
+        for (idx, ch) in chapters.iter().enumerate() {
+            if let Some(ord) = parse_chapter_ordinal(&ch.title) {
+                if ord == 1 && first_one.is_none() {
+                    first_one = Some(idx);
+                    max_seen = 1;
+                } else if ord == 1 && max_seen >= 2 {
+                    resets.push(idx);
+                    max_seen = 1;
+                } else if ord > max_seen {
+                    max_seen = ord;
+                }
+            }
+        }
+        let enough_resets = resets.len() >= 2 || (resets.len() == 1 && max_seen >= 2);
+        let mut candidate_roots = Vec::new();
+        if enough_resets && let Some(first) = first_one {
+            let mut starts = vec![first];
+            starts.extend(resets);
+            for s in starts {
+                let lo = s.saturating_sub(3);
+                let mut picked = None;
+                for back in (lo..s).rev() {
+                    if is_plausible_book_root_title(&chapters[back].title) {
+                        picked = Some(back);
+                        break;
+                    }
+                }
+                if let Some(p) = picked
+                    && candidate_roots.last().is_none_or(|&prev| p >= prev + 2)
+                {
+                    candidate_roots.push(p);
+                }
+            }
+        }
+        if candidate_roots.len() >= 2 {
+            roots = candidate_roots;
+        }
+    }
+
+    if roots.len() < 2 {
+        return;
+    }
+
+    for ch in chapters.iter_mut() {
+        ch.toc_level = 0;
+    }
+    for (ri, &root) in roots.iter().enumerate() {
+        let end = roots.get(ri + 1).copied().unwrap_or(chapters.len());
+        chapters[root].toc_level = 0;
+        for ch in &mut chapters[root + 1..end] {
+            ch.toc_level = 1;
+        }
+    }
+}
+
+fn fnv1a_cache_key(schema: u64, path: &str, len: u64, mtime_secs: u64) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    feed(&schema.to_le_bytes());
+    feed(path.as_bytes());
+    feed(&len.to_le_bytes());
+    feed(&mtime_secs.to_le_bytes());
+    hash
+}
+
+fn prune_book_cache(cache_dir: &Path, max_files: usize) {
+    let Ok(read_dir) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = read_dir
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("gz") {
+                return None;
+            }
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, p))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, old_path) in files.into_iter().skip(max_files) {
+        let _ = fs::remove_file(old_path);
+    }
 }
 
 #[cfg(test)]
@@ -3128,6 +4877,469 @@ mod tests {
             })
             .collect();
         assert_eq!(order, ["p1.png", "p2.png", "p10.png"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_ncx_and_nav_toc_preserve_nested_levels() {
+        let ncx = r#"
+        <ncx><navMap>
+          <navPoint id="b1" playOrder="1">
+            <navLabel><text>秘密</text></navLabel>
+            <content src="Text/b1.xhtml"/>
+            <navPoint id="b1c1" playOrder="2">
+              <navLabel><text>1</text></navLabel>
+              <content src="Text/b1_1.xhtml"/>
+            </navPoint>
+          </navPoint>
+        </navMap></ncx>"#;
+        let items = parse_ncx_toc(ncx, "OEBPS/");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].path, "OEBPS/Text/b1.xhtml");
+        assert_eq!(items[0].title, "秘密");
+        assert_eq!(items[0].level, 0);
+        assert_eq!(items[1].path, "OEBPS/Text/b1_1.xhtml");
+        assert_eq!(items[1].title, "1");
+        assert_eq!(items[1].level, 1);
+
+        let nav = r#"
+        <html><body><nav epub:type="toc"><ol>
+          <li><a href="b1.xhtml">白夜行</a>
+            <ol><li><a href="b1_1.xhtml">第一章</a></li></ol>
+          </li>
+        </ol></nav></body></html>"#;
+        let nitems = parse_nav_toc(nav, "");
+        assert_eq!(nitems.len(), 2);
+        assert_eq!(nitems[0].path, "b1.xhtml");
+        assert_eq!(nitems[0].level, 0);
+        assert_eq!(nitems[1].path, "b1_1.xhtml");
+        assert_eq!(nitems[1].level, 1);
+    }
+
+    #[test]
+    fn epub_fragment_toc_splits_single_file_anthology_and_generates_previews() {
+        let dir = std::env::temp_dir().join(format!("folio_frag_toc_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let epub_path = dir.join("wang_anyi.epub");
+        let file = fs::File::create(&epub_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let opts = SimpleFileOptions::default();
+
+        zip.start_file("mimetype", opts).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+        zip.start_file("META-INF/container.xml", opts).unwrap();
+        zip.write_all(
+            br#"<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>"#,
+        )
+        .unwrap();
+        zip.start_file("OEBPS/content.opf", opts).unwrap();
+        zip.write_all(
+            r#"<package><metadata><dc:title>王安忆中篇精选</dc:title></metadata>
+            <manifest>
+              <item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>
+              <item id="all" href="all.xhtml" media-type="application/xhtml+xml"/>
+            </manifest>
+            <spine toc="ncx"><itemref idref="all"/></spine></package>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("OEBPS/toc.ncx", opts).unwrap();
+        zip.write_all(
+            r#"<ncx><navMap>
+              <navPoint id="s1"><navLabel><text>小鲍庄</text></navLabel><content src="all.xhtml#s1"/>
+                <navPoint id="s1c1"><navLabel><text>一</text></navLabel><content src="all.xhtml#s1c1"/></navPoint>
+                <navPoint id="s1c2"><navLabel><text>二</text></navLabel><content src="all.xhtml#s1c2"/></navPoint>
+              </navPoint>
+              <navPoint id="s2"><navLabel><text>叔叔的故事</text></navLabel><content src="all.xhtml#s2"/>
+                <navPoint id="s2c1"><navLabel><text>一</text></navLabel><content src="all.xhtml#s2c1"/></navPoint>
+                <navPoint id="s2c2"><navLabel><text>二</text></navLabel><content src="all.xhtml#s2c2"/></navPoint>
+              </navPoint>
+            </navMap></ncx>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("OEBPS/all.xhtml", opts).unwrap();
+        zip.write_all(
+            r#"<html><body>
+              <div id="s1"><h1 id="s1c1">一</h1><p>这天清晨，小鲍庄下了一场好雨。</p></div>
+              <h2 id="s1c2">二</h2><p>捞渣在河边捡回一只漂来的木匣子。</p>
+              <h1 id="s2">叔叔的故事</h1><p>那是八十年代初的一个秋夜。</p>
+              <h2 id="s2c1">一</h2><p>叔叔从乡下回城的那天没有下雨。</p>
+              <h2 id="s2c2">二</h2><p>弄堂里的煤炉升起了淡蓝色烟雾。</p>
+            </body></html>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let book = Book::from_file(&epub_path).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        let titles: Vec<&str> = book.chapters.iter().map(|c| c.title.as_str()).collect();
+        let levels: Vec<u8> = book.chapters.iter().map(|c| c.toc_level).collect();
+        assert_eq!(titles, vec!["小鲍庄", "一", "二", "叔叔的故事", "一", "二"]);
+        assert_eq!(levels, vec![0, 1, 1, 0, 1, 1]);
+        assert_eq!(book.display_chapter_title(1), "小鲍庄 · 一");
+        assert!(
+            book.toc_row_subtitle(1)
+                .unwrap()
+                .contains("这天清晨，小鲍庄")
+        );
+        assert!(book.toc_row_subtitle(4).unwrap().contains("叔叔从乡下回城"));
+    }
+
+    #[test]
+    fn infer_anthology_hierarchy_supports_chinese_numerals_and_h1_h2_contrast() {
+        let mk = |title: &str, hlevel: Option<u8>, body: &str| Chapter {
+            title: title.to_string(),
+            toc_level: 0,
+            blocks: {
+                let mut v = Vec::new();
+                if let Some(l) = hlevel {
+                    v.push(TextBlock::Heading {
+                        level: l,
+                        spans: vec![InlineSpan::plain(title)],
+                    });
+                }
+                v.push(TextBlock::Paragraph(vec![InlineSpan::plain(body)]));
+                v
+            },
+            footnotes: HashMap::new(),
+        };
+
+        // Chinese numeral resets (Wang Anyi style: 一、二、三).
+        let mut lit = vec![
+            mk("小鲍庄", None, "导语"),
+            mk("一", None, "清晨下雨。"),
+            mk("二", None, "河边木匣。"),
+            mk("三", None, "村里集会。"),
+            mk("叔叔的故事", None, "引言"),
+            mk("一", None, "秋夜回城。"),
+            mk("二", None, "弄堂煤炉。"),
+            mk("三", None, "书桌旧信。"),
+        ];
+        infer_anthology_hierarchy(&mut lit);
+        assert_eq!(
+            lit.iter().map(|c| c.toc_level).collect::<Vec<_>>(),
+            vec![0, 1, 1, 1, 0, 1, 1, 1]
+        );
+
+        // H1 vs H2 heading-level contrast without numeric resets.
+        let mut h_anth = vec![
+            mk("逐鹿中街", Some(1), "正文甲"),
+            mk("初遇", Some(2), "正文乙"),
+            mk("重逢", Some(2), "正文丙"),
+            mk("长恨歌", Some(1), "正文丁"),
+            mk("弄堂", Some(2), "正文戊"),
+            mk("闺阁", Some(2), "正文己"),
+        ];
+        infer_anthology_hierarchy(&mut h_anth);
+        assert_eq!(
+            h_anth.iter().map(|c| c.toc_level).collect::<Vec<_>>(),
+            vec![0, 1, 1, 0, 1, 1]
+        );
+    }
+
+    #[test]
+    fn trustworthy_toc_is_not_clobbered_by_multi_h1_chapter() {
+        let ch = vec![Chapter {
+            title: "小鲍庄".into(),
+            toc_level: 0,
+            blocks: vec![
+                TextBlock::Heading {
+                    level: 1,
+                    spans: vec![InlineSpan::plain("一")],
+                },
+                TextBlock::Paragraph(vec![InlineSpan::plain("第一段")]),
+                TextBlock::Heading {
+                    level: 1,
+                    spans: vec![InlineSpan::plain("二")],
+                },
+                TextBlock::Paragraph(vec![InlineSpan::plain("第二段")]),
+            ],
+            footnotes: HashMap::new(),
+        }];
+        let rebuilt = reconstruct_chapters(ch, true);
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].title, "小鲍庄");
+    }
+
+    #[test]
+    fn infer_anthology_hierarchy_detects_frontmatter_and_ordinal_resets() {
+        let mk = |title: &str| Chapter {
+            title: title.to_string(),
+            toc_level: 0,
+            blocks: vec![TextBlock::Paragraph(vec![InlineSpan::plain("正文")])],
+            footnotes: HashMap::new(),
+        };
+
+        // Pass A: repeated 版权信息 / 目录 per book inside flat anthology.
+        let mut anth_a = vec![
+            mk("总目录"),
+            mk("秘密"),
+            mk("版权信息"),
+            mk("目录"),
+            mk("1"),
+            mk("2"),
+            mk("白夜行"),
+            mk("版权信息"),
+            mk("目录"),
+            mk("1"),
+            mk("2"),
+        ];
+        infer_anthology_hierarchy(&mut anth_a);
+        let levels_a: Vec<u8> = anth_a.iter().map(|c| c.toc_level).collect();
+        assert_eq!(levels_a, vec![0, 0, 1, 1, 1, 1, 0, 1, 1, 1, 1]);
+
+        let book_a = Book {
+            title: "合集".into(),
+            author: None,
+            chapters: anth_a,
+            footnotes: HashMap::new(),
+            cover: None,
+        };
+        assert!(book_a.has_toc_hierarchy());
+        assert_eq!(book_a.toc_section_indices(), vec![1, 6]);
+        assert_eq!(book_a.toc_child_count(1), 4);
+        assert_eq!(book_a.display_chapter_title(4), "秘密 · 1");
+
+        // Pass B: repeated chapter ordinal resets back to 1 without 版权信息.
+        let mut anth_b = vec![
+            mk("书甲"),
+            mk("1"),
+            mk("2"),
+            mk("3"),
+            mk("书乙"),
+            mk("1"),
+            mk("2"),
+            mk("3"),
+        ];
+        infer_anthology_hierarchy(&mut anth_b);
+        let levels_b: Vec<u8> = anth_b.iter().map(|c| c.toc_level).collect();
+        assert_eq!(levels_b, vec![0, 1, 1, 1, 0, 1, 1, 1]);
+
+        // Flat single novel stays flat.
+        let mut single = vec![mk("第一章"), mk("第二章"), mk("第三章"), mk("第四章")];
+        infer_anthology_hierarchy(&mut single);
+        assert!(single.iter().all(|c| c.toc_level == 0));
+    }
+
+    #[test]
+    fn toc_row_subtitle_excludes_auxiliary_matter_and_summarizes_bare_dividers() {
+        let mk_ch = |title: &str, toc_level: u8, body: Option<&str>| Chapter {
+            title: title.to_string(),
+            toc_level,
+            blocks: match body {
+                Some(txt) => vec![TextBlock::Paragraph(vec![InlineSpan::plain(txt)])],
+                None => vec![TextBlock::Heading {
+                    level: 2,
+                    spans: vec![InlineSpan::plain(title)],
+                }],
+            },
+            footnotes: HashMap::new(),
+        };
+        let book = Book {
+            title: "测试合集".into(),
+            author: None,
+            chapters: vec![
+                mk_ch("长恨歌", 0, None),
+                mk_ch("第四章", 1, None),
+                mk_ch("12.祸起萧墙", 1, Some("弄堂里起了风，灯影摇晃。")),
+                mk_ch("13.碧落黄泉", 1, Some("那年冬天来得格外的早。")),
+                mk_ch("后折页", 1, Some("作者简介与出版信息。")),
+                mk_ch("谁杀了她", 0, None),
+                mk_ch("第六章", 1, None),
+                mk_ch("1", 1, Some("沉默的时光总是显得漫长而不安。")),
+                mk_ch("2", 1, Some("二十分钟后，门铃急促地响了起来。")),
+                mk_ch("3", 1, Some("他盯着窗外的雨幕没有说话。")),
+            ],
+            footnotes: HashMap::new(),
+            cover: None,
+        };
+        assert!(is_auxiliary_matter_title("后折页"));
+        assert!(is_auxiliary_matter_title("前折页"));
+        assert!(is_auxiliary_matter_title("书名页"));
+        assert!(is_auxiliary_matter_title("封底"));
+        assert_eq!(
+            book.toc_row_subtitle(1).as_deref(),
+            Some("含：12.祸起萧墙 · 13.碧落黄泉")
+        );
+        assert_eq!(
+            book.toc_row_subtitle(6).as_deref(),
+            Some("含 3 节 · 沉默的时光总是显得漫长而不安。")
+        );
+    }
+
+    #[test]
+    fn three_level_hierarchy_and_sub_volume_promotion_work() {
+        let mk = |title: &str, toc_level: u8| Chapter {
+            title: title.to_string(),
+            toc_level,
+            blocks: vec![TextBlock::Paragraph(vec![InlineSpan::plain("正文。")])],
+            footnotes: HashMap::new(),
+        };
+        let mut chapters = vec![
+            mk("天香", 0),
+            mk("版权页", 1),
+            mk("第一卷 造园", 1),
+            mk("1 桃林", 1),
+            mk("2 喜盈门", 1),
+            mk("第二卷 绣画", 1),
+            mk("15 希昭", 1),
+            mk("16 议婚", 1),
+            mk("后折页", 1),
+        ];
+        infer_sub_volume_hierarchy(&mut chapters);
+        let levels: Vec<u8> = chapters.iter().map(|c| c.toc_level).collect();
+        assert_eq!(levels, vec![0, 1, 1, 2, 2, 1, 2, 2, 1]);
+
+        let book = Book {
+            title: "王安忆合集".into(),
+            author: None,
+            chapters,
+            footnotes: HashMap::new(),
+            cover: None,
+        };
+        assert_eq!(book.toc_root_of(3), Some(0));
+        assert_eq!(book.toc_parent_of(3), Some(2));
+        assert_eq!(book.toc_child_count(0), 8);
+        assert_eq!(book.toc_child_count(2), 2);
+        assert!(book.toc_section_contains(0, 4));
+        assert!(book.toc_section_contains(2, 4));
+        assert_eq!(book.display_chapter_title(3), "天香 · 第一卷 造园 · 1 桃林");
+        assert!(book.toc_has_auxiliary_rows());
+    }
+
+    #[test]
+    fn markdown_html_keywords_and_cbz_volume_folders_parse_cleanly() {
+        let md = b"# Folio Guide\n\nIntro paragraph with **bold**, *italic*, `code`, and ~~strike~~.\n\n## Architecture\n\n> Simple pure Rust reader.\n\n- Fast\n- Lightweight\n\n| Key | Val |\n| --- | --- |\n| Target | Kindle |\n\n### Layout\n\n```rust\nlet x = 1;\n```\n\nRust Kindle reader Rust Kindle.\n";
+        assert_eq!(
+            detect_format(md, Some(Path::new("guide.md"))),
+            BookFormat::Markdown
+        );
+        let md_book = Book::from_markdown_bytes("fallback".into(), md);
+        assert_eq!(md_book.title, "Folio Guide");
+        assert_eq!(md_book.chapters.len(), 3);
+        assert_eq!(
+            md_book
+                .chapters
+                .iter()
+                .map(|c| c.toc_level)
+                .collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(
+            md_book.chapters[1]
+                .blocks
+                .iter()
+                .any(|b| matches!(b, TextBlock::Table { .. }))
+        );
+        assert!(
+            md_book.chapters[2]
+                .blocks
+                .iter()
+                .any(|b| matches!(b, TextBlock::CodeBlock(_)))
+        );
+
+        let kws = md_book.extract_search_keywords(6);
+        assert!(!kws.is_empty());
+        assert!(!kws.iter().any(|k| is_auxiliary_matter_title(k)));
+
+        let html = b"<!DOCTYPE html><html><head><title>Paper Note</title></head><body>\
+            <p><a href=\"#s1\">Section One</a></p><p><a href=\"#s2\">Section Two</a></p>\
+            <div id=\"s1\"><p>First section body.</p></div>\
+            <div id=\"s2\"><p>Second section body.</p></div></body></html>";
+        assert_eq!(detect_format(html, None), BookFormat::Html);
+        let html_book = Book::from_html_bytes("fallback".into(), html);
+        assert_eq!(html_book.title, "Paper Note");
+        assert!(html_book.chapters.len() >= 2);
+
+        // Multi-folder CBZ produces collapsible volume TOC roots.
+        let mut zip_bytes = Vec::new();
+        {
+            use std::io::Write;
+            let mut zip = zip::ZipWriter::new(Cursor::new(&mut zip_bytes));
+            let opts = zip::write::SimpleFileOptions::default();
+            for name in ["Vol01/001.jpg", "Vol01/002.jpg", "Vol02/001.jpg"] {
+                zip.start_file(name, opts).unwrap();
+                zip.write_all(b"\xff\xd8\xff\xd9").unwrap();
+            }
+            zip.finish().unwrap();
+        }
+        let cbz = Book::from_cbz_with_source(&zip_bytes, None, "Manga".into()).unwrap();
+        assert_eq!(cbz.chapters.len(), 3);
+        assert_eq!(cbz.chapters[0].title, "Vol01");
+        assert_eq!(cbz.chapters[0].toc_level, 0);
+        assert_eq!(cbz.chapters[1].toc_level, 1);
+        assert_eq!(cbz.chapters[2].title, "Vol02");
+        assert_eq!(cbz.chapters[2].toc_level, 0);
+        assert!(cbz.has_toc_hierarchy());
+    }
+
+    #[test]
+    fn cjk_keyword_mining_figure_index_and_gzipped_book_cache_work() {
+        let mk_ch = |title: &str, blocks: Vec<TextBlock>| Chapter {
+            title: title.into(),
+            toc_level: 0,
+            blocks,
+            footnotes: HashMap::new(),
+        };
+        let book = Book {
+            title: "长篇测试".into(),
+            author: None,
+            chapters: vec![
+                mk_ch(
+                    "一",
+                    vec![
+                        TextBlock::Paragraph(vec![InlineSpan::plain(
+                            "林黛玉走进庭院，林黛玉望着远处的竹影。林黛玉轻轻叹息。王熙凤笑着迎了上来。",
+                        )]),
+                        TextBlock::Paragraph(vec![InlineSpan::plain(
+                            "Fig. 1 Main system pipeline.",
+                        )]),
+                        TextBlock::Table {
+                            headers: vec!["Method".into(), "Score".into()],
+                            rows: vec![vec!["Folio".into(), "99".into()]],
+                        },
+                    ],
+                ),
+                mk_ch(
+                    "二",
+                    vec![TextBlock::Paragraph(vec![InlineSpan::plain(
+                        "林黛玉翻开诗稿，林黛玉默默念起旧句。王熙凤点头称赞。王熙凤转身离去。",
+                    )])],
+                ),
+            ],
+            footnotes: HashMap::new(),
+            cover: None,
+        };
+        let figs = book.extract_figures_and_tables(10);
+        assert_eq!(figs.len(), 2);
+        let kws = book.extract_search_keywords(8);
+        assert!(kws.contains(&"图表".to_string()), "got {kws:?}");
+        assert!(
+            kws.iter().any(|k| k == "林黛玉" || k == "王熙凤"),
+            "expected CJK entity in keywords: {kws:?}"
+        );
+
+        // Large-book gzipped cache round-trip (>512 KiB TXT).
+        let dir = std::env::temp_dir().join(format!("folio_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let book_path = dir.join("big.txt");
+        let cache_dir = dir.join("cache");
+        let big_text =
+            "第一章 启程\n\n".to_string() + &"夜色漫过窗台，风轻轻吹动书页。\n\n".repeat(12_000);
+        fs::write(&book_path, &big_text).unwrap();
+        assert!(fs::metadata(&book_path).unwrap().len() >= 512 * 1024);
+
+        let b1 = Book::from_file_cached(&book_path, &cache_dir).unwrap();
+        assert!(
+            fs::read_dir(&cache_dir).unwrap().count() == 1,
+            "cache file should be created"
+        );
+        let b2 = Book::from_file_cached(&book_path, &cache_dir).unwrap();
+        assert_eq!(b1.chapters.len(), b2.chapters.len());
+        assert_eq!(b1.title, b2.title);
         let _ = fs::remove_dir_all(&dir);
     }
 }

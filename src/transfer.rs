@@ -43,11 +43,15 @@ pub enum UploadKind {
 
 impl UploadKind {
     pub fn badge(self) -> &'static str {
+        self.badge_for(crate::storage::UiLang::Zh)
+    }
+
+    pub fn badge_for(self, lang: crate::storage::UiLang) -> &'static str {
         match self {
-            Self::Book => "书籍",
-            Self::Font => "字体",
-            Self::Wallpaper => "壁纸",
-            Self::Dict => "词典",
+            Self::Book => crate::storage::tr(lang, "书籍", "Book"),
+            Self::Font => crate::storage::tr(lang, "字体", "Font"),
+            Self::Wallpaper => crate::storage::tr(lang, "壁纸", "Wallpaper"),
+            Self::Dict => crate::storage::tr(lang, "词典", "Dict"),
         }
     }
 
@@ -79,6 +83,7 @@ pub struct ReceivedFile {
 
 #[derive(Serialize)]
 struct BooksApiResponse {
+    ui_lang: String,
     books: Vec<BookEntryJson>,
     recent: Vec<RecentEntryJson>,
     wallpapers: Vec<String>,
@@ -315,6 +320,295 @@ pub fn set_wifi_enabled(enable: bool) -> bool {
     }
 }
 
+/// Discovered or saved Wi-Fi network entry for the built-in Wi-Fi Manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal_dbm: i32,
+    pub secured: bool,
+    pub saved: bool,
+    pub connected: bool,
+    pub network_id: Option<u32>,
+}
+
+/// Decode `wpa_supplicant` `\xNN` UTF-8 escapes and `\\` / `\"` sequences in SSIDs.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn decode_wpa_ssid(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'x' | b'X' if i + 3 < bytes.len() => {
+                    if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 2]), hex_val(bytes[i + 3])) {
+                        out.push((hi << 4) | lo);
+                        i += 4;
+                        continue;
+                    }
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                    continue;
+                }
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+/// Parse `wpa_cli -i wlan0 scan_results` output, keeping the strongest signal per SSID.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_wpa_scan_results(output: &str) -> Vec<WifiNetwork> {
+    let mut by_ssid: std::collections::HashMap<String, WifiNetwork> =
+        std::collections::HashMap::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("bssid") || trimmed.starts_with("Selected") {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let signal_dbm = cols[2].trim().parse::<i32>().unwrap_or(-90);
+        let flags = cols[3].to_ascii_uppercase();
+        let secured = flags.contains("WPA") || flags.contains("WEP") || flags.contains("RSN");
+        let ssid = decode_wpa_ssid(cols[4..].join("\t").trim());
+        if ssid.is_empty() {
+            continue;
+        }
+        by_ssid
+            .entry(ssid.clone())
+            .and_modify(|existing| {
+                if signal_dbm > existing.signal_dbm {
+                    existing.signal_dbm = signal_dbm;
+                    existing.secured = secured;
+                }
+            })
+            .or_insert(WifiNetwork {
+                ssid,
+                signal_dbm,
+                secured,
+                saved: false,
+                connected: false,
+                network_id: None,
+            });
+    }
+    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.signal_dbm
+            .cmp(&a.signal_dbm)
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    list
+}
+
+/// Parse `wpa_cli -i wlan0 list_networks` output into `(id, decoded_ssid, is_current)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn parse_wpa_list_networks(output: &str) -> Vec<(u32, String, bool)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("network id")
+            || trimmed.starts_with("Selected")
+        {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 2 {
+            continue;
+        }
+        let Ok(id) = cols[0].trim().parse::<u32>() else {
+            continue;
+        };
+        let ssid = decode_wpa_ssid(cols[1].trim());
+        if ssid.is_empty() {
+            continue;
+        }
+        let flags = cols.get(3).copied().unwrap_or("");
+        let is_current = flags.to_ascii_uppercase().contains("CURRENT");
+        out.push((id, ssid, is_current));
+    }
+    out
+}
+
+/// Merge scan results and saved `wpa_supplicant` networks, sorting connected > saved > signal.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn merge_wifi_networks(
+    mut scanned: Vec<WifiNetwork>,
+    saved: Vec<(u32, String, bool)>,
+    current_ssid: Option<&str>,
+) -> Vec<WifiNetwork> {
+    for (id, ssid, is_current) in saved {
+        let active = is_current || current_ssid.is_some_and(|c| c == ssid);
+        if let Some(entry) = scanned.iter_mut().find(|n| n.ssid == ssid) {
+            entry.saved = true;
+            entry.network_id = Some(id);
+            entry.connected = active;
+        } else {
+            scanned.push(WifiNetwork {
+                ssid,
+                signal_dbm: -100,
+                secured: true,
+                saved: true,
+                connected: active,
+                network_id: Some(id),
+            });
+        }
+    }
+    if let Some(cur) = current_ssid.filter(|s| !s.is_empty())
+        && let Some(entry) = scanned.iter_mut().find(|n| n.ssid == cur)
+    {
+        entry.connected = true;
+    }
+    scanned.sort_by(|a, b| {
+        b.connected
+            .cmp(&a.connected)
+            .then_with(|| b.saved.cmp(&a.saved))
+            .then_with(|| b.signal_dbm.cmp(&a.signal_dbm))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    scanned
+}
+
+/// Scan nearby Wi-Fi networks and merge with saved Kindle `wpa_supplicant` profiles.
+pub fn scan_wifi_networks() -> Vec<WifiNetwork> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = std::process::Command::new("wpa_cli")
+            .args(["-i", "wlan0", "scan"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(450));
+        let scan_out =
+            run_cmd_stdout("wpa_cli", &["-i", "wlan0", "scan_results"]).unwrap_or_default();
+        let list_out =
+            run_cmd_stdout("wpa_cli", &["-i", "wlan0", "list_networks"]).unwrap_or_default();
+        let status = probe_wifi_status();
+        merge_wifi_networks(
+            parse_wpa_scan_results(&scan_out),
+            parse_wpa_list_networks(&list_out),
+            status.ssid.as_deref(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wpa_quote_value(s: &str) -> String {
+    let cleaned: String = s.chars().filter(|c| !c.is_control()).collect();
+    let escaped = cleaned.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+/// Connect to a saved or new Wi-Fi network via `wpa_cli`.
+pub fn connect_wifi_network(
+    ssid: &str,
+    password: Option<&str>,
+    existing_id: Option<u32>,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = set_wifi_enabled(true);
+        if let Some(id) = existing_id
+            && password.is_none()
+        {
+            let id_s = id.to_string();
+            let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "enable_network", &id_s]);
+            let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "select_network", &id_s]);
+            let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "reassociate"]);
+            let _ = std::process::Command::new("lipc-set-prop")
+                .args(["com.lab126.wifid", "ensureConnection", "1"])
+                .status();
+            return Ok(());
+        }
+        let id_str = if let Some(id) = existing_id {
+            id.to_string()
+        } else {
+            run_cmd_stdout("wpa_cli", &["-i", "wlan0", "add_network"])
+                .and_then(|s| s.lines().last().map(|l| l.trim().to_string()))
+                .filter(|s| s.parse::<u32>().is_ok())
+                .ok_or_else(|| "wpa_cli add_network failed".to_string())?
+        };
+        let q_ssid = wpa_quote_value(ssid);
+        let ok_ssid = run_cmd_stdout(
+            "wpa_cli",
+            &["-i", "wlan0", "set_network", &id_str, "ssid", &q_ssid],
+        )
+        .is_some_and(|r| r.contains("OK"));
+        if !ok_ssid {
+            return Err("failed to set SSID".to_string());
+        }
+        let ok_auth = if let Some(pw) = password.filter(|p| !p.is_empty()) {
+            let q_pw = wpa_quote_value(pw);
+            run_cmd_stdout(
+                "wpa_cli",
+                &["-i", "wlan0", "set_network", &id_str, "psk", &q_pw],
+            )
+            .is_some_and(|r| r.contains("OK"))
+        } else {
+            run_cmd_stdout(
+                "wpa_cli",
+                &["-i", "wlan0", "set_network", &id_str, "key_mgmt", "NONE"],
+            )
+            .is_some_and(|r| r.contains("OK"))
+        };
+        if !ok_auth {
+            let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "remove_network", &id_str]);
+            return Err("failed to set Wi-Fi password".to_string());
+        }
+        let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "enable_network", &id_str]);
+        let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "select_network", &id_str]);
+        let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "save_config"]);
+        let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "reassociate"]);
+        let _ = std::process::Command::new("lipc-set-prop")
+            .args(["com.lab126.wifid", "ensureConnection", "1"])
+            .status();
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ssid, password, existing_id);
+        Err("Wi-Fi connection requires Kindle Linux".to_string())
+    }
+}
+
+/// Remove a saved Wi-Fi profile from `wpa_supplicant`.
+pub fn forget_wifi_network(network_id: u32) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let id_s = network_id.to_string();
+        let ok = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "remove_network", &id_s])
+            .is_some_and(|r| r.contains("OK"));
+        let _ = run_cmd_stdout("wpa_cli", &["-i", "wlan0", "save_config"]);
+        if ok {
+            Ok(())
+        } else {
+            Err("failed to forget network".to_string())
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = network_id;
+        Err("Wi-Fi management requires Kindle Linux".to_string())
+    }
+}
+
 /// Percent-decode a UTF-8 query/path value.
 fn percent_decode(input: &str) -> Option<String> {
     let bytes = input.as_bytes();
@@ -377,9 +671,8 @@ pub fn classify_and_sanitize(raw_name: &str) -> Option<(UploadKind, String)> {
     } else {
         let ext = path.extension()?.to_str()?.to_ascii_lowercase();
         match ext.as_str() {
-            "epub" | "pdf" | "cbz" | "fb2" | "mobi" | "azw3" | "azw" | "txt" | "md" => {
-                UploadKind::Book
-            }
+            "epub" | "pdf" | "cbz" | "fb2" | "mobi" | "azw3" | "azw" | "txt" | "md"
+            | "markdown" | "html" | "htm" => UploadKind::Book,
             "ttf" | "otf" | "ttc" => UploadKind::Font,
             "png" | "jpg" | "jpeg" => UploadKind::Wallpaper,
             "ifo" | "idx" | "dict" | "dz" => UploadKind::Dict,
@@ -1114,6 +1407,11 @@ fn build_books_json(base_dir: &Path, received: &Arc<Mutex<Vec<ReceivedFile>>>) -
         .unwrap_or_else(|_| StandbyCard::default_for_reading(None, None));
 
     serde_json::to_string(&BooksApiResponse {
+        ui_lang: match state.ui_lang {
+            crate::storage::UiLang::Zh => "zh",
+            crate::storage::UiLang::En => "en",
+        }
+        .to_string(),
         books,
         recent,
         wallpapers,
@@ -1688,6 +1986,44 @@ pub(crate) mod tests {
 
         server.stop();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wpa_wifi_parsers_decode_utf8_dedup_and_sort() {
+        assert_eq!(decode_wpa_ssid(r"\xe4\xb9\xa6\xe6\x88\xbf"), "书房");
+        assert_eq!(decode_wpa_ssid(r#"Bob\"s\\WiFi"#), r#"Bob"s\WiFi"#);
+
+        let scan = "bssid / frequency / signal level / flags / ssid\n\
+            aa:bb:cc:dd:ee:01\t2412\t-68\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n\
+            aa:bb:cc:dd:ee:02\t5180\t-45\t[WPA2-PSK-CCMP][ESS]\tHomeNet\n\
+            aa:bb:cc:dd:ee:03\t2437\t-72\t[ESS]\tCafeFree\n\
+            aa:bb:cc:dd:ee:04\t2462\t-55\t[WPA2-PSK-CCMP][ESS]\t\\xe4\\xb9\\xa6\\xe6\\x88\\xbf\n\
+            aa:bb:cc:dd:ee:05\t2412\t-40\t[ESS]\t\n";
+        let scanned = parse_wpa_scan_results(scan);
+        assert_eq!(scanned.len(), 3);
+        assert_eq!(scanned[0].ssid, "HomeNet");
+        assert_eq!(scanned[0].signal_dbm, -45);
+        assert!(scanned[0].secured);
+        assert_eq!(scanned[1].ssid, "书房");
+        assert_eq!(scanned[2].ssid, "CafeFree");
+        assert!(!scanned[2].secured);
+
+        let list = "network id / ssid / bssid / flags\n\
+            0\t\\xe4\\xb9\\xa6\\xe6\\x88\\xbf\tany\t[CURRENT]\n\
+            1\tOffice5G\tany\t[DISABLED]\n";
+        let saved = parse_wpa_list_networks(list);
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0], (0, "书房".to_string(), true));
+
+        let merged = merge_wifi_networks(scanned, saved, Some("书房"));
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].ssid, "书房");
+        assert!(merged[0].connected && merged[0].saved);
+        assert_eq!(merged[0].network_id, Some(0));
+        assert_eq!(merged[1].ssid, "Office5G");
+        assert!(merged[1].saved && !merged[1].connected);
+        assert_eq!(merged[2].ssid, "HomeNet");
+        assert_eq!(merged[3].ssid, "CafeFree");
     }
 
     fn send_raw_http(port: u16, req: &[u8]) -> Vec<u8> {

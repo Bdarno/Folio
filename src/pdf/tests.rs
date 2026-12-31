@@ -186,7 +186,10 @@ fn gap_recovery_requires_independent_consistent_chapters_and_matching_font() {
             gaps: vec![(0, font), (6, ObjectIdentifier::new(9, 0))],
             ..Line::default()
         });
-        let mut pages = [PageContent { lines, image: None }];
+        let mut pages = [PageContent {
+            lines,
+            ..PageContent::default()
+        }];
         gaps::restore(&mut pages);
         pages[0].lines.last().unwrap().text.clone()
     };
@@ -291,4 +294,274 @@ fn local_pdf_matches_epub_chapters_and_paragraphs() {
         "matched {} titles, {blocks} text blocks, {chars} non-whitespace characters",
         pdf.chapters.len()
     );
+}
+
+#[test]
+fn academic_two_column_paper_deinterleaves_strips_margins_and_styles_abstract() {
+    let mk_line = |text: &str, x: f32, y: f32, font_size: f32, bold: bool| Line {
+        text: text.to_string(),
+        gaps: Vec::new(),
+        bold,
+        x,
+        y,
+        font_size,
+    };
+    let mk_page = |pnum: usize, mut extra: Vec<Line>| {
+        let mut lines = vec![
+            mk_line("IEEE TRANSACTIONS ON E-INK", 50.0, 760.0, 8.0, false),
+            mk_line(&format!("{pnum}"), 300.0, 28.0, 9.0, false),
+        ];
+        lines.append(&mut extra);
+        PageContent {
+            lines,
+            page_width: 612.0,
+            page_height: 792.0,
+            ..PageContent::default()
+        }
+    };
+
+    // Page 1 has interleaved left/right column lines plus spanning title & abstract.
+    let p1 = mk_page(
+        1,
+        vec![
+            mk_line(
+                "Efficient Reflow for Handheld E-Ink Readers",
+                80.0,
+                710.0,
+                18.0,
+                true,
+            ),
+            mk_line("Abstract", 50.0, 650.0, 10.0, true),
+            mk_line(
+                "This paper presents a lightweight reflow engine.",
+                50.0,
+                630.0,
+                10.0,
+                false,
+            ),
+            mk_line("1 Introduction", 50.0, 600.0, 11.0, true),
+            mk_line("2.1 Methods", 320.0, 600.0, 10.0, true),
+            mk_line(
+                "LEFT_FIRST line in column one is wide enough.",
+                50.0,
+                580.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "RIGHT_FIRST line in column two is wide enough.",
+                320.0,
+                580.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "LEFT_SECOND line continues column one text.",
+                50.0,
+                560.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "RIGHT_SECOND line continues column two text.",
+                320.0,
+                560.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "LEFT_THIRD line stays inside column one.",
+                50.0,
+                540.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "RIGHT_THIRD line stays inside column two.",
+                320.0,
+                540.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "LEFT_FOURTH concludes column one cleanly.",
+                50.0,
+                520.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "[1] Alice Smith. E-Ink Rendering. 2024.",
+                320.0,
+                520.0,
+                10.0,
+                false,
+            ),
+            mk_line(
+                "[2] Bob Jones. Reading Comfort. 2025.",
+                320.0,
+                500.0,
+                10.0,
+                false,
+            ),
+        ],
+    );
+    let pages = vec![
+        p1,
+        mk_page(
+            2,
+            vec![mk_line(
+                "Body text on page two continues.",
+                50.0,
+                500.0,
+                10.0,
+                false,
+            )],
+        ),
+        mk_page(
+            3,
+            vec![mk_line(
+                "Body text on page three continues.",
+                50.0,
+                500.0,
+                10.0,
+                false,
+            )],
+        ),
+        mk_page(
+            4,
+            vec![mk_line(
+                "Body text on page four continues.",
+                50.0,
+                500.0,
+                10.0,
+                false,
+            )],
+        ),
+    ];
+    let (chapters, _) = super::reflow::build_document(pages, &[]);
+    let all_text: String = chapters
+        .iter()
+        .flat_map(|c| &c.blocks)
+        .filter_map(TextBlock::plain_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(
+        !all_text.contains("IEEE TRANSACTIONS"),
+        "running header should be stripped: {all_text}"
+    );
+    let l1 = all_text.find("LEFT_FIRST").unwrap();
+    let l4 = all_text.find("LEFT_FOURTH").unwrap();
+    let r1 = all_text.find("RIGHT_FIRST").unwrap();
+    let r3 = all_text.find("RIGHT_THIRD").unwrap();
+    assert!(
+        l1 < l4 && l4 < r1 && r1 < r3,
+        "column order wrong: {all_text}"
+    );
+    assert!(
+        chapters
+            .iter()
+            .flat_map(|c| &c.blocks)
+            .any(|b| matches!(b, TextBlock::BlockQuote(_))),
+        "Abstract body should render as BlockQuote"
+    );
+    let ref1 = chapters
+        .iter()
+        .flat_map(|c| &c.blocks)
+        .filter_map(TextBlock::plain_text)
+        .find(|t| t.starts_with("[1]"));
+    let ref2 = chapters
+        .iter()
+        .flat_map(|c| &c.blocks)
+        .filter_map(TextBlock::plain_text)
+        .find(|t| t.starts_with("[2]"));
+    assert!(
+        ref1.is_some() && ref2.is_some(),
+        "bibliography entries should split cleanly"
+    );
+}
+
+#[test]
+fn pdf_embedded_outlines_build_chapter_hierarchy() {
+    let p1 = stream("", b"BT /F1 12 Tf 72 700 Td (Opening page text.) Tj ET");
+    let p2 = stream("", b"BT /F1 12 Tf 72 700 Td (Chapter two text.) Tj ET");
+    let p3 = stream("", b"BT /F1 12 Tf 72 700 Td (Chapter three text.) Tj ET");
+    // 1: Catalog, 2: Info, 3: Pages, 4/5/6: Page objs, 7/8/9: Contents, 10: Font, 11: Outlines, 12/13/14: Items
+    let data = document(&[
+        b"<< /Type /Catalog /Pages 3 0 R /Outlines 11 0 R >>".to_vec(),
+        b"<< /Title (Outline Paper) >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R 5 0 R 6 0 R] /Count 3 >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Contents 7 0 R /Resources << /Font << /F1 10 0 R >> >> >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Contents 8 0 R /Resources << /Font << /F1 10 0 R >> >> >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Contents 9 0 R /Resources << /Font << /F1 10 0 R >> >> >>".to_vec(),
+        p1,
+        p2,
+        p3,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        b"<< /Type /Outlines /First 12 0 R /Last 13 0 R >>".to_vec(),
+        b"<< /Title (Part One) /Parent 11 0 R /Next 13 0 R /First 14 0 R /Dest [4 0 R /Fit] >>".to_vec(),
+        b"<< /Title (Part Two) /Parent 11 0 R /Prev 12 0 R /Dest [6 0 R /Fit] >>".to_vec(),
+        b"<< /Title (Section 1.1) /Parent 12 0 R /Dest [5 0 R /Fit] >>".to_vec(),
+    ]);
+    let book = super::parse(data, Path::new("paper.pdf"), "paper".into()).expect("pdf parses");
+    let summary: Vec<(&str, u8)> = book
+        .chapters
+        .iter()
+        .map(|c| (c.title.as_str(), c.toc_level))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![("Part One", 0), ("Section 1.1", 1), ("Part Two", 0)]
+    );
+}
+
+#[test]
+fn pdf_flate_decode_rgb_figure_with_png_predictor_extracts_as_inline_image() {
+    // Build an 80x80 RGB image encoded with FlateDecode + PNG Sub predictor (filter byte 1).
+    let (w, h, ch) = (80usize, 80usize, 3usize);
+    let row_bytes = w * ch;
+    let mut filtered = Vec::with_capacity((row_bytes + 1) * h);
+    for _y in 0..h {
+        filtered.push(1); // Sub filter
+        // First pixel (100, 150, 200), remaining pixels identical (delta = 0).
+        filtered.extend_from_slice(&[100, 150, 200]);
+        filtered.resize(filtered.len() + row_bytes - ch, 0);
+    }
+    let mut enc = ZlibEncoder::new(Vec::new(), Compression::fast());
+    enc.write_all(&filtered).unwrap();
+    let img_bytes = enc.finish().unwrap();
+    let img_stream = stream(
+        " /Type /XObject /Subtype /Image /Width 80 /Height 80 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /DecodeParms << /Predictor 12 /Colors 3 /Columns 80 >> ",
+        &img_bytes,
+    );
+    let p_stream = stream(
+        "",
+        b"BT /F1 10 Tf 50 700 Td (Fig. 1 Architecture overview.) Tj ET q 200 0 0 200 50 400 cm /Im1 Do Q",
+    );
+    let data = document(&[
+        b"<< /Type /Catalog /Pages 3 0 R >>".to_vec(),
+        b"<< /Title (Flate Paper) >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 6 0 R >> /XObject << /Im1 7 0 R >> >> >>".to_vec(),
+        p_stream,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        img_stream,
+    ]);
+    let book =
+        super::parse(data, Path::new("flate.pdf"), "flate".into()).expect("flate pdf parses");
+    let img = book.chapters[0].blocks.iter().find_map(|b| match b {
+        TextBlock::Image {
+            caption,
+            source,
+            is_jpeg,
+            ..
+        } => Some((caption.clone(), source.clone(), *is_jpeg)),
+        _ => None,
+    });
+    let (caption, source, is_jpeg) = img.expect("inline FlateDecode figure extracted");
+    assert!(!is_jpeg, "flate figure should be encoded as PNG");
+    assert_eq!(caption.as_deref(), Some("Fig. 1 Architecture overview."));
+    let png_bytes = source.load_bytes().expect("embedded png readable");
+    assert!(png_bytes.starts_with(b"\x89PNG"));
 }

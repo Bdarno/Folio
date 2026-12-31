@@ -215,78 +215,147 @@ pub struct FontEntry {
     pub path: PathBuf,
 }
 
-/// Map a font filename stem or id to a clear Chinese display name and style hint.
-pub fn friendly_font_meta(stem_or_id: &str) -> (String, &'static str) {
+/// Map a font filename stem or id to a clear display name and style hint in the chosen UI language.
+pub fn friendly_font_meta_for(
+    stem_or_id: &str,
+    lang: crate::storage::UiLang,
+) -> (String, &'static str) {
+    use crate::storage::tr;
     let trimmed = stem_or_id.trim();
     let lower = trimmed.to_ascii_lowercase();
     if lower.contains("lxgwneozhisong") || lower.contains("neozhisong") {
-        ("霞鹜新致宋".to_string(), "宋体 · 书卷衬线")
+        (
+            tr(lang, "霞鹜新致宋", "LXGW NeoZhiSong").to_string(),
+            tr(lang, "宋体 · 书卷衬线", "Serif · Bookish CJK"),
+        )
     } else if lower.contains("lxgwwenkai") || lower.contains("wenkai") {
-        ("霞鹜文楷".to_string(), "楷体 · 温润手写")
+        (
+            tr(lang, "霞鹜文楷", "LXGW WenKai").to_string(),
+            tr(lang, "楷体 · 温润手写", "Kai · Warm Handwritten"),
+        )
     } else if lower.contains("lxgwneoxihei") || lower.contains("neoxihei") {
-        ("霞鹜新晰黑".to_string(), "黑体 · 类苹方无衬线")
+        (
+            tr(lang, "霞鹜新晰黑", "LXGW NeoXiHei").to_string(),
+            tr(lang, "黑体 · 类苹方无衬线", "Sans · Clean CJK"),
+        )
     } else if lower.contains("pingfang") {
-        ("苹方".to_string(), "黑体 · 现代无衬线")
+        (
+            tr(lang, "苹方", "PingFang SC").to_string(),
+            tr(lang, "黑体 · 现代无衬线", "Sans · Modern CJK"),
+        )
     } else if lower.contains("stsong") || lower.contains("songti") {
-        ("华文宋体".to_string(), "宋体 · 经典衬线")
+        (
+            tr(lang, "华文宋体", "Songti SC").to_string(),
+            tr(lang, "宋体 · 经典衬线", "Serif · Classic CJK"),
+        )
     } else if lower.contains("myinghei")
         || lower.contains("mhei")
         || lower.contains("stheiti")
         || lower.contains("heiti")
     {
-        ("华文黑体".to_string(), "黑体 · 现代无衬线")
+        (
+            tr(lang, "华文黑体", "Heiti SC").to_string(),
+            tr(lang, "黑体 · 现代无衬线", "Sans · Modern CJK"),
+        )
     } else if lower.contains("hiragino") {
-        ("冬青黑体".to_string(), "黑体 · 现代无衬线")
+        (
+            tr(lang, "冬青黑体", "Hiragino Sans").to_string(),
+            tr(lang, "黑体 · 现代无衬线", "Sans · Crisp CJK"),
+        )
     } else if lower.contains("stkaiti") || lower.contains("kaiti") {
-        ("华文楷体".to_string(), "楷体 · 手写楷书")
+        (
+            tr(lang, "华文楷体", "Kaiti SC").to_string(),
+            tr(lang, "楷体 · 手写楷书", "Kai · Calligraphic"),
+        )
     } else if lower.contains("styuan") || lower.contains("yuan") {
-        ("华文圆体".to_string(), "圆体 · 柔和圆角")
+        (
+            tr(lang, "华文圆体", "Yuanti SC").to_string(),
+            tr(lang, "圆体 · 柔和圆角", "Rounded · Soft CJK"),
+        )
     } else if lower.contains("sourcehansans")
         || lower.contains("notosanscjk")
         || lower.contains("notosanssc")
     {
-        ("思源黑体".to_string(), "黑体 · 现代无衬线")
+        (
+            tr(lang, "思源黑体", "Noto Sans CJK").to_string(),
+            tr(lang, "黑体 · 现代无衬线", "Sans · Modern CJK"),
+        )
     } else if lower.contains("sourcehanserif")
         || lower.contains("notoserifcjk")
         || lower.contains("notoserifsc")
     {
-        ("思源宋体".to_string(), "宋体 · 经典衬线")
+        (
+            tr(lang, "思源宋体", "Noto Serif CJK").to_string(),
+            tr(lang, "宋体 · 经典衬线", "Serif · Classic CJK"),
+        )
     } else if lower.contains("fangsong") || lower.contains("stfangsong") {
-        ("仿宋".to_string(), "仿宋 · 古籍书卷")
+        (
+            tr(lang, "仿宋", "FangSong").to_string(),
+            tr(lang, "仿宋 · 古籍书卷", "FangSong · Editorial"),
+        )
     } else if lower.contains("bookerly") {
-        ("Bookerly（英文衬线）".to_string(), "英文衬线 · 亚马逊内置")
+        (
+            tr(lang, "Bookerly（英文衬线）", "Bookerly").to_string(),
+            tr(lang, "英文衬线 · 亚马逊内置", "Serif · Amazon Built-in"),
+        )
     } else if lower.contains("caecilia") {
-        ("Caecilia（经典衬线）".to_string(), "英文衬线 · 经典书体")
+        (
+            tr(lang, "Caecilia（经典衬线）", "Caecilia").to_string(),
+            tr(lang, "英文衬线 · 经典书体", "Serif · Classic Book"),
+        )
     } else if lower.contains("ember") {
         (
-            "Amazon Ember（英文黑体）".to_string(),
-            "英文无衬线 · 亚马逊内置",
+            tr(lang, "Amazon Ember（英文黑体）", "Amazon Ember").to_string(),
+            tr(lang, "英文无衬线 · 亚马逊内置", "Sans · Amazon Built-in"),
         )
     } else if lower.contains("baskerville") {
-        ("Baskerville（英文衬线）".to_string(), "英文衬线 · 古典书体")
+        (
+            tr(lang, "Baskerville（英文衬线）", "Baskerville").to_string(),
+            tr(lang, "英文衬线 · 古典书体", "Serif · Transitional"),
+        )
     } else if lower.contains("palatino") {
-        ("Palatino（英文衬线）".to_string(), "英文衬线 · 文艺衬线")
+        (
+            tr(lang, "Palatino（英文衬线）", "Palatino").to_string(),
+            tr(lang, "英文衬线 · 文艺衬线", "Serif · Literary"),
+        )
     } else if lower.contains("futura") {
-        ("Futura（英文几何黑）".to_string(), "英文无衬线 · 几何体")
+        (
+            tr(lang, "Futura（英文几何黑）", "Futura").to_string(),
+            tr(lang, "英文无衬线 · 几何体", "Sans · Geometric"),
+        )
     } else if lower.contains("helvetica") {
-        ("Helvetica（英文黑体）".to_string(), "英文无衬线 · 经典体")
+        (
+            tr(lang, "Helvetica（英文黑体）", "Helvetica").to_string(),
+            tr(lang, "英文无衬线 · 经典体", "Sans · Classic"),
+        )
     } else if lower.contains("opendyslexic") {
-        ("OpenDyslexic".to_string(), "易读体 · 辅助阅读")
+        (
+            "OpenDyslexic".to_string(),
+            tr(lang, "易读体 · 辅助阅读", "Accessible · Dyslexia-friendly"),
+        )
     } else if lower.contains("code2000") {
-        ("Code2000（全字库）".to_string(), "全字符 · Unicode 兼容")
+        (
+            tr(lang, "Code2000（全字库）", "Code2000").to_string(),
+            tr(lang, "全字符 · Unicode 兼容", "Fallback · Broad Unicode"),
+        )
     } else if lower.contains("dejavu") {
         (
-            "DejaVu Sans（英文黑体）".to_string(),
-            "英文无衬线 · 系统内置",
+            tr(lang, "DejaVu Sans（英文黑体）", "DejaVu Sans").to_string(),
+            tr(lang, "英文无衬线 · 系统内置", "Sans · System Built-in"),
         )
     } else if lower.contains("arial") {
         (
-            "Arial Unicode（全字库）".to_string(),
-            "全字符 · Unicode 兼容",
+            tr(lang, "Arial Unicode（全字库）", "Arial Unicode").to_string(),
+            tr(lang, "全字符 · Unicode 兼容", "Fallback · Broad Unicode"),
         )
     } else {
-        (trimmed.to_string(), "自定义字体")
+        (trimmed.to_string(), tr(lang, "自定义字体", "Custom Font"))
     }
+}
+
+/// Map a font filename stem or id to a clear Chinese display name and style hint.
+pub fn friendly_font_meta(stem_or_id: &str) -> (String, &'static str) {
+    friendly_font_meta_for(stem_or_id, crate::storage::UiLang::Zh)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1697,9 +1766,18 @@ mod tests {
             "关灯 暗光 25% 室内 50% 明亮 80%",
             "Wi-Fi · 已开 已关 未知 阅读自动关",
             "休眠画面 · 立即深度休眠",
+            "收起全卷 展开全卷 当前书卷 合集 部 展开 收起 含：",
+            "收起回总览点书名展开后再直达节",
+            "搜书 藏辅文 只看正文 书内搜索 清空 键盘 空格 退格 搜 双页拆分 点底栏切换 漫画翻页 日漫右→左",
+            "全书搜 封面墙 列表 书籍 论文 漫画 仅本书 全部书籍 图表",
+            "省电模式 语言 硬件与维护 立即休眠 飞行省电模式 压感防误触锁定 压感灵敏度 轻 中 重 震动反馈 轻柔 清脆 时区 清理缓存 安全重启",
+            "扫描附近网络 阅读自动关 连接至网络 加密 开放网络 已保存 不在范围 忘记 大写 显示 隐藏 取消 确认重启",
+            "正在安全重启 已保存阅读进度与设置 界面语言 简体中文 可用 网络 电量 本地书库 解析缓存",
+            "旋转 整段 句 标为已读 标为未读 已读完 已读 在读 未读 书架搜索 文件夹 目录",
             "−",
             "…",
             "—",
+            "•",
         ];
         let mut checked = 0usize;
         for entry in read_dir.flatten() {
@@ -1754,6 +1832,14 @@ mod tests {
         assert_eq!(
             friendly_font_meta("SomeCustomFont"),
             ("SomeCustomFont".to_string(), "自定义字体")
+        );
+        assert_eq!(
+            friendly_font_meta_for("LXGWNeoZhiSong", crate::storage::UiLang::En),
+            ("LXGW NeoZhiSong".to_string(), "Serif · Bookish CJK")
+        );
+        assert_eq!(
+            friendly_font_meta_for("Bookerly-Regular", crate::storage::UiLang::En),
+            ("Bookerly".to_string(), "Serif · Amazon Built-in")
         );
     }
 
